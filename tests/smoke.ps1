@@ -4127,6 +4127,18 @@ Test-SmokeFunction 'ConsoleMenu' '#143 handler [T]: si Set-PctkConsoleCursor tir
     [string] $sBad = @($bad.Lines | ForEach-Object { $_.TrimEnd() }) -join "`n"
     if ($sOk -cne $sBad) { throw ("la pantalla del redibujo completo difiere de la del surgical:`n{0}`n---`n{1}" -f $sOk, $sBad) }
     if ($sOk -notmatch '> \[x\] \[ 2\] Herramienta B') { throw ("la pantalla final no muestra la fila 2 resaltada y marcada:`n{0}" -f $sOk) }
+    # La flecha sola: el redibujo completo del Espacio taparia un catch roto en la
+    # flecha. Sin mas teclas el lector sale por 'fallback' con la pantalla como quedo.
+    $ok  = Invoke-Smoke143MultiKeys -Keys @(New-Smoke72Key 'Down')
+    $bad = Invoke-Smoke143MultiKeys -Keys @(New-Smoke72Key 'Down') -CursorThrows
+    foreach ($run in @([PSCustomObject]@{ N = 'con cursor'; R = $ok }, [PSCustomObject]@{ N = 'cursor roto'; R = $bad })) {
+        if ([string] $run.R.Result.Action -cne 'fallback' -or [int] $run.R.Result.HiIdx -ne 1) { throw ("flecha sola {0}: Action '{1}' HiIdx {2}; esperado 'fallback' y 1" -f $run.N, $run.R.Result.Action, $run.R.Result.HiIdx) }
+    }
+    if ($bad.Headers -le $ok.Headers) { throw ("flecha sola, cursor roto: el header se dibujo {0} veces, con cursor {1}: no hubo redibujo completo" -f $bad.Headers, $ok.Headers) }
+    $sOk  = @($ok.Lines  | ForEach-Object { $_.TrimEnd() }) -join "`n"
+    $sBad = @($bad.Lines | ForEach-Object { $_.TrimEnd() }) -join "`n"
+    if ($sOk -cne $sBad) { throw ("flecha sola: la pantalla del redibujo completo difiere de la del surgical:`n{0}`n---`n{1}" -f $sOk, $sBad) }
+    if ($sOk -notmatch '> \[ \] \[ 2\] Herramienta B') { throw ("flecha sola: la fila 2 no quedo resaltada:`n{0}" -f $sOk) }
 }
 
 Test-SmokeFunction 'ConsoleMenu' '#72 paso 4 handler: sin PRE el aviso va en la fila PRE del banner y no hay linea suelta' {
