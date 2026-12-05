@@ -4048,6 +4048,99 @@ Test-SmokeFunction 'ConsoleMenu' '#72 cierre handler: si Set-PctkConsoleCursor t
     }
 }
 
+# ─── #143: el [T] (Read-PctkMultiChoice) mueve el cursor por el seam ─────────
+# Mismo criterio que el test de arriba, para el lector de seleccion multiple:
+# el redibujo surgical (flecha, Espacio) mueve el cursor por Set-PctkConsoleCursor
+# y, si la consola no lo deja, el catch pide un redibujo completo. Corre el lector
+# REAL con una pantalla simulada de caracteres y una cola de teclas.
+function Invoke-Smoke143MultiKeys {
+    # Headers cuenta los renders del header (cada redibujo completo pasa por uno);
+    # Moves, las llamadas a Set-PctkConsoleCursor. -CursorThrows: el seam tira.
+    # Cuando la cola de teclas se vacia, el sondeo tira y el lector devuelve
+    # Action = 'fallback'.
+    param([object[]] $Keys = @(), [switch] $CursorThrows)
+    $scr = @{ X = 0; Y = 0; Lines = [System.Collections.Generic.List[string]]::new()
+              Keys = [System.Collections.Generic.Queue[object]]::new(); Headers = 0; Moves = 0 }
+    foreach ($k in $Keys) { $scr.Keys.Enqueue($k) }
+    function Write-Host {
+        param([Parameter(Position = 0)] $Object = '', $ForegroundColor, $BackgroundColor, [switch] $NoNewline)
+        [string] $plain = ([string]$Object) -replace '\x1b\[[0-9;?]*[A-Za-z]', ''
+        while ($scr.Lines.Count -le $scr.Y) { $scr.Lines.Add('') }
+        [string] $ln = $scr.Lines[$scr.Y].PadRight($scr.X + $plain.Length)
+        $scr.Lines[$scr.Y] = $ln.Substring(0, $scr.X) + $plain + $ln.Substring($scr.X + $plain.Length)
+        $scr.X += $plain.Length
+        if (-not $NoNewline) { $scr.Y++; $scr.X = 0 }
+    }
+    function Clear-Host { $scr.Lines.Clear(); $scr.X = 0; $scr.Y = 0 }
+    function Get-PctkConsoleCursorTop { return [int] $scr.Y }
+    function Get-PctkConsoleWindowHeight { return 30 }
+    function Set-PctkConsoleCursor {
+        param([int] $X, [int] $Y)
+        $scr.Moves++
+        if ($CursorThrows) { throw 'smoke143: SetCursorPosition no disponible' }
+        $scr.X = $X; $scr.Y = $Y
+    }
+    function Test-PctkConsoleResized { return $false }
+    function Test-PctkConsoleKeyAvailable {
+        if ($scr.Keys.Count -gt 0) { return $true }
+        throw 'smoke143: sin mas teclas'
+    }
+    function Read-PctkConsoleKey { return $scr.Keys.Dequeue() }
+    function Show-PctkMenuTooSmallNotice { throw 'smoke143: la consola simulada no tendria que quedar chica' }
+    [object[]] $items = @(
+        [PSCustomObject]@{ Label = '[ 1] Herramienta A          [diag        ] OK';    Color = 'Green' }
+        [PSCustomObject]@{ Label = '[ 2] Herramienta B          [bench       ] falta'; Color = 'DarkYellow' }
+        [PSCustomObject]@{ Label = '[ 3] Herramienta C          [sensores    ] falta'; Color = 'DarkYellow' }
+    )
+    [scriptblock] $rh = { Clear-Host; $scr.Headers++; Write-Host '  HERRAMIENTAS EXTERNAS' }
+    [bool] $vtBefore = $script:PctkVT
+    $script:PctkVT = $true
+    try {
+        $res = Read-PctkMultiChoice -Items $items -RenderHeader $rh -Checked ([bool[]]::new($items.Count)) -ActionKeys @('F', 'O', 'T')
+    } finally { $script:PctkVT = $vtBefore; $script:PctkBannerCompact = $false }
+    return [PSCustomObject]@{ Result = $res; Headers = [int] $scr.Headers; Moves = [int] $scr.Moves; Lines = [string[]] $scr.Lines.ToArray() }
+}
+
+Test-SmokeFunction 'ConsoleMenu' '#143 handler [T]: si Set-PctkConsoleCursor tira, Read-PctkMultiChoice cae a un redibujo completo y el resultado es el mismo' {
+    [object[]] $keys = @(
+        (New-Smoke72Key 'Down')
+        [ConsoleKeyInfo]::new([char]' ', [ConsoleKey]::Spacebar, $false, $false, $false)
+        (New-Smoke72Key 'Enter')
+    )
+    $ok  = Invoke-Smoke143MultiKeys -Keys $keys
+    $bad = Invoke-Smoke143MultiKeys -Keys $keys -CursorThrows
+    foreach ($run in @([PSCustomObject]@{ N = 'con cursor'; R = $ok }, [PSCustomObject]@{ N = 'cursor roto'; R = $bad })) {
+        $r = $run.R.Result
+        if ([string] $r.Action -cne 'submit') { throw ("{0}: Action '{1}'; esperado 'submit' (Abajo, Espacio, Enter)" -f $run.N, $r.Action) }
+        if ([int] $r.HiIdx -ne 1) { throw ("{0}: HiIdx {1}; esperado 1" -f $run.N, $r.HiIdx) }
+        [string] $chk = (@($r.Checked) | ForEach-Object { [int] [bool] $_ }) -join ''
+        if ($chk -ne '010') { throw ("{0}: Checked {1}; esperado 010 (solo el segundo marcado)" -f $run.N, $chk) }
+    }
+    # El seam se ejerce: con cursor, flecha y Espacio son redibujo surgical por
+    # Set-PctkConsoleCursor y el header se dibuja UNA vez.
+    if ($ok.Moves -eq 0) { throw 'Read-PctkMultiChoice no movio el cursor por Set-PctkConsoleCursor ([Console]::SetCursorPosition directo?): su fallback queda sin probar' }
+    if ($ok.Headers -ne 1) { throw ("con cursor el header se dibujo {0} veces; esperado 1 (redibujo surgical)" -f $ok.Headers) }
+    # El fallback: con el cursor roto, cada tecla que redibuja pide un redibujo completo.
+    if ($bad.Moves -eq 0) { throw 'con el cursor roto nadie llamo a Set-PctkConsoleCursor' }
+    if ($bad.Headers -le $ok.Headers) { throw ("cursor roto: el header se dibujo {0} veces, con cursor {1}: no hubo redibujo completo" -f $bad.Headers, $ok.Headers) }
+    [string] $sOk  = @($ok.Lines  | ForEach-Object { $_.TrimEnd() }) -join "`n"
+    [string] $sBad = @($bad.Lines | ForEach-Object { $_.TrimEnd() }) -join "`n"
+    if ($sOk -cne $sBad) { throw ("la pantalla del redibujo completo difiere de la del surgical:`n{0}`n---`n{1}" -f $sOk, $sBad) }
+    if ($sOk -notmatch '> \[x\] \[ 2\] Herramienta B') { throw ("la pantalla final no muestra la fila 2 resaltada y marcada:`n{0}" -f $sOk) }
+    # La flecha sola: el redibujo completo del Espacio taparia un catch roto en la
+    # flecha. Sin mas teclas el lector sale por 'fallback' con la pantalla como quedo.
+    $ok  = Invoke-Smoke143MultiKeys -Keys @(New-Smoke72Key 'Down')
+    $bad = Invoke-Smoke143MultiKeys -Keys @(New-Smoke72Key 'Down') -CursorThrows
+    foreach ($run in @([PSCustomObject]@{ N = 'con cursor'; R = $ok }, [PSCustomObject]@{ N = 'cursor roto'; R = $bad })) {
+        if ([string] $run.R.Result.Action -cne 'fallback' -or [int] $run.R.Result.HiIdx -ne 1) { throw ("flecha sola {0}: Action '{1}' HiIdx {2}; esperado 'fallback' y 1" -f $run.N, $run.R.Result.Action, $run.R.Result.HiIdx) }
+    }
+    if ($bad.Headers -le $ok.Headers) { throw ("flecha sola, cursor roto: el header se dibujo {0} veces, con cursor {1}: no hubo redibujo completo" -f $bad.Headers, $ok.Headers) }
+    $sOk  = @($ok.Lines  | ForEach-Object { $_.TrimEnd() }) -join "`n"
+    $sBad = @($bad.Lines | ForEach-Object { $_.TrimEnd() }) -join "`n"
+    if ($sOk -cne $sBad) { throw ("flecha sola: la pantalla del redibujo completo difiere de la del surgical:`n{0}`n---`n{1}" -f $sOk, $sBad) }
+    if ($sOk -notmatch '> \[ \] \[ 2\] Herramienta B') { throw ("flecha sola: la fila 2 no quedo resaltada:`n{0}" -f $sOk) }
+}
+
 Test-SmokeFunction 'ConsoleMenu' '#72 paso 4 handler: sin PRE el aviso va en la fila PRE del banner y no hay linea suelta' {
     $p = Get-SmokeMenuPhoto -Width 120 -Height 30
     [string] $txt = @($p.Lines) -join "`n"
@@ -4832,7 +4925,7 @@ function Get-Smoke72MenuKeyLiteralHits {
     return [PSCustomObject]@{ Hits = [string[]] $hits.ToArray(); Scanned = [string[]] $scanned.ToArray() }
 }
 
-Test-SmokeFunction 'Router' '#72 guard: ninguna funcion del producto (core\, modules\, raiz) compara la eleccion del menu principal contra una tecla literal (AST)' {
+Test-SmokeFunction 'Router' '#72 guard: ninguna funcion del producto (core\, modules\, utils\, raiz) compara la eleccion del menu principal contra una tecla literal (AST)' {
     [string[]] $keys = @(@((Get-MainMenuSpec).Entradas) | Where-Object { $_.Tipo -eq 'Opcion' } | ForEach-Object { [string] $_.Tecla })
     if (@($keys | Where-Object { $_ -in @('X', 'U', 'L') }).Count -ne 3) { throw ('la tabla perdio X/U/L: {0}' -f ($keys -join ',')) }
     # Anti-vacuidad 1: el detector caza la forma vieja (if y switch) en un AST de muestra.
@@ -4842,12 +4935,14 @@ Test-SmokeFunction 'Router' '#72 guard: ninguna funcion del producto (core\, mod
     [int] $nMuestra = @((Get-Smoke72MenuKeyLiteralHits -Ast $muestra -Keys $keys -Source 'muestra').Hits).Count
     if ($nMuestra -ne 2) { throw ("el detector no caza la intercepcion hardcodeada en la muestra ({0} de 2)" -f $nMuestra) }
     # El barrido: el mismo que el guard de Read-PctkMenuChoice, preguntandole a las
-    # carpetas y no a una lista de archivos: core\, modules\ (recursivo) y los .ps1
-    # de la raiz. Hasta el cierre de #72 barria solo core\: una intercepcion por
-    # tecla literal en un modulo pasaba verde.
+    # carpetas y no a una lista de archivos: core\, modules\ (recursivo), utils\
+    # (recursivo: ahi viven la tabla y los lectores) y los .ps1 de la raiz. Hasta
+    # el cierre de #72 barria solo core\: una intercepcion por tecla literal en un
+    # modulo pasaba verde; hasta #143, lo mismo en utils\.
     $sources = [ordered]@{
         'core'    = @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'core') -Filter '*.ps1' -File)
         'modules' = @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'modules') -Filter '*.ps1' -File -Recurse)
+        'utils'   = @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'utils') -Filter '*.ps1' -File -Recurse)
         'raiz'    = @(Get-ChildItem -LiteralPath $repoRoot -Filter '*.ps1' -File)
     }
     [System.Collections.Generic.List[string]] $hits = [System.Collections.Generic.List[string]]::new()
@@ -4868,6 +4963,8 @@ Test-SmokeFunction 'Router' '#72 guard: ninguna funcion del producto (core\, mod
     }
     # Anti-vacuidad 3: el loop del menu principal tiene que estar entre lo barrido.
     if (-not $scanned.Contains('Show-MainMenu')) { throw ('el barrido no vio Show-MainMenu (vio: {0}): el guard quedaria verde por vacuidad' -f ($scanned -join ', ')) }
+    # #143: y el lector de la tabla en utils\ (Get-MainMenuRows llama a Get-MainMenuSpec).
+    if (-not $scanned.Contains('Get-MainMenuRows')) { throw ('el barrido no vio Get-MainMenuRows de utils\ (vio: {0}): utils\ quedaria afuera' -f ($scanned -join ', ')) }
     if ($hits.Count -gt 0) {
         throw ('intercepcion por tecla literal fuera de la tabla ({0}); la decide Salida en Get-MainMenuSpec -> {1}' -f $hits.Count, ($hits -join ' | '))
     }
@@ -4934,7 +5031,7 @@ function Get-Smoke72ChoiceLiteralHits {
     return [PSCustomObject]@{ Hits = [string[]] $hits.ToArray(); Scanned = [string[]] $scanned.ToArray() }
 }
 
-Test-SmokeFunction 'Router' '#72 guard: ninguna funcion del producto (core\, modules\, raiz) que llame a Read-PctkMenuChoice compara la eleccion contra una tecla literal (AST)' {
+Test-SmokeFunction 'Router' '#72 guard: ninguna funcion del producto (core\, modules\, utils\, raiz) que llame a Read-PctkMenuChoice compara la eleccion contra una tecla literal (AST)' {
     # Anti-vacuidad 1: el detector caza las formas viejas en un AST de muestra: if
     # directo, -in, switch sobre una derivada y la comparacion en linea; y no marca
     # lo que decide la tabla (Salida de la entrada) ni un comentario.
@@ -4956,21 +5053,30 @@ function Show-Muestra {
     if ($hm.Count -ne 4) { throw ("el detector cazo {0} de 4 en la muestra: {1}" -f $hm.Count, ($hm -join ' | ')) }
     # El barrido: todo lo de producto, preguntandole a las carpetas y no a una lista
     # de archivos (si el codigo se muda o aparece un menu nuevo, sigue guardando):
-    # core\, modules\ (recursivo: un submenu puede vivir en su modulo, como [F]) y
-    # los .ps1 de la raiz del repo.
-    [object[]] $files = @(
-        @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'core') -Filter '*.ps1' -File)
-        @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'modules') -Filter '*.ps1' -File -Recurse)
-        @(Get-ChildItem -LiteralPath $repoRoot -Filter '*.ps1' -File)
-    )
+    # core\, modules\ (recursivo: un submenu puede vivir en su modulo, como [F]),
+    # utils\ (recursivo: ahi viven los lectores y la tabla; hasta #143 no se
+    # barria) y los .ps1 de la raiz del repo.
+    $sources = [ordered]@{
+        'core'    = @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'core') -Filter '*.ps1' -File)
+        'modules' = @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'modules') -Filter '*.ps1' -File -Recurse)
+        'utils'   = @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'utils') -Filter '*.ps1' -File -Recurse)
+        'raiz'    = @(Get-ChildItem -LiteralPath $repoRoot -Filter '*.ps1' -File)
+    }
     [System.Collections.Generic.List[string]] $hits = [System.Collections.Generic.List[string]]::new()
     [System.Collections.Generic.List[string]] $scanned = [System.Collections.Generic.List[string]]::new()
-    foreach ($f in $files) {
-        $tk = $null; $pe = $null
-        $ast = [System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref] $tk, [ref] $pe)
-        $r = Get-Smoke72ChoiceLiteralHits -Ast $ast -Source ($f.FullName.Substring($repoRoot.Length).TrimStart('\'))
-        foreach ($h in @($r.Hits)) { [void] $hits.Add($h) }
-        foreach ($s in @($r.Scanned)) { [void] $scanned.Add($s) }
+    foreach ($src in $sources.Keys) {
+        # Anti-vacuidad por carpeta, igual que el guard del menu principal: cada
+        # carpeta del barrido aporta archivos con funciones.
+        [int] $fnCount = 0
+        foreach ($f in @($sources[$src])) {
+            $tk = $null; $pe = $null
+            $ast = [System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref] $tk, [ref] $pe)
+            $fnCount += @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)).Count
+            $r = Get-Smoke72ChoiceLiteralHits -Ast $ast -Source ($f.FullName.Substring($repoRoot.Length).TrimStart('\'))
+            foreach ($h in @($r.Hits)) { [void] $hits.Add($h) }
+            foreach ($s in @($r.Scanned)) { [void] $scanned.Add($s) }
+        }
+        if (@($sources[$src]).Count -eq 0 -or $fnCount -eq 0) { throw ('el barrido de {0} no vio archivos con funciones ({1} archivos, {2} funciones): el guard quedaria verde por vacuidad' -f $src, @($sources[$src]).Count, $fnCount) }
     }
     # Anti-vacuidad 2: los menus de seleccion unica tienen que estar entre lo barrido
     # ([T] no llama a Read-PctkMenuChoice: tiene su lector de seleccion multiple).
