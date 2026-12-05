@@ -2,6 +2,18 @@
 
 Registro de cambios de PCTk. Formato: Keep a Changelog + SemVer.
 
+## [2.16.0] - 2026-12-05
+
+Release: **el `[L]` deja de ofrecer un paquete que el CRM rechazó**. Si el CRM avisa que el ZIP llegó roto o incompleto, PCTk lo dice en llano, no lo vuelve a ofrecer en los cierres siguientes y sigue a armar el paquete nuevo del día.
+
+### Fixed
+
+- **Un paquete rechazado por el CRM ya no se ofrece de nuevo (`[L]`)**: cuando el CRM responde que el ZIP no sirve (HTTP 422), PCTk lo anota en el marcador del último paquete y deja de contarlo como pendiente de subir. Antes lo volvía a ofrecer en cada cierre, aunque reintentar no lo arreglaba. En el mismo cierre, en vez de terminar, sigue a armar el paquete nuevo. El ZIP rechazado queda en el Escritorio por si hace falta mirarlo. Un error de red, del servidor o del inicio de sesión se sigue reintentando como antes.
+
+### Changed
+
+- **El `[T]` (herramientas externas) usa las mismas rutinas de consola que los demás menús** para leer el teclado y mover el cursor. Se ve y se usa igual; ahora el redibujo de respaldo, el que entra cuando la consola no deja mover el cursor, tiene prueba automática.
+
 ## [2.15.0] - 2026-11-23
 
 Release: **PCTk lee los eventos de Windows**. El snapshot junta un resumen de los errores que Windows registró en los últimos 30 días (hardware, placa de video, disco, apagados, programas que se cierran solos) y lo muestra en el reporte para el cliente, en el informe técnico y en el prompt de research.
