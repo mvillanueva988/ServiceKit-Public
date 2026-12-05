@@ -8234,7 +8234,7 @@ Test-SmokeFunction 'CrmUpload' 'con un paquete sin subir, el [L] ofrece ESE y no
         function Get-BundlePendienteDeSubir { [PSCustomObject]@{ ZipPath = $zip; ClosedAt = $hace7 } }
         function Write-PctkWarn { param([string] $Message) $script:enPantalla += $Message }
         function Write-PctkHint { param([string] $Message) $script:enPantalla += $Message }
-        function Invoke-CrmUploadOffer { param([string] $ZipPath, [string] $OutputRootOverride = '')
+        function Invoke-CrmUploadOffer { param([string] $ZipPath, [string] $OutputRootOverride = '', [switch] $YaConfirmado)
             $script:subidoDe = $ZipPath
             return [PSCustomObject]@{ Intentado = $true; Ok = $true; Motivo = '' } }
         function Invoke-CloseService { throw 'RE-EMPAQUETO teniendo un paquete sin subir' }
@@ -8335,6 +8335,70 @@ Test-SmokeFunction 'CrmUpload' '#142: un ZIP que el CRM rechazo (422) el [L] no 
         if ($script:envios -ne 1) { throw ('segunda pasada: volvio a ofrecer y subir el ZIP rechazado ({0} envios)' -f $script:envios) }
         if (($script:enPantalla -join ' | ') -match 'todavia no subiste') { throw 'segunda pasada: lo volvio a ofrecer como pendiente' }
         if ($script:empaqueto -ne 1) { throw 'segunda pasada: no fue derecho a armar un paquete nuevo' }
+    } finally {
+        Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+Test-SmokeFunction 'CrmUpload' '#144: con pendiente, el [L] pregunta UNA sola vez si subir (y el cierre normal tambien)' {
+    # El defecto: el handler preguntaba "Subir ESE en vez de armar otro?" y, con
+    # el si, Invoke-CrmUploadOffer volvia a preguntar "Subir el paquete al CRM?".
+    # Dos preguntas para una sola decision.
+    #
+    # Corre por el HANDLER (Invoke-ServiceClose) en los dos caminos: con un
+    # pendiente (el del bug) y sin pendiente (paquete recien armado: tiene que
+    # seguir preguntando UNA vez, porque ahi nadie pregunto antes). El teclado
+    # anota cada pregunta; la red es un doble que cuenta y no sale a ningun lado.
+    [string] $tmp = Join-Path $env:TEMP ('pctk-smoke-144-{0}' -f ([guid]::NewGuid().ToString('N').Substring(0,8)))
+    [string] $zip = Join-Path $tmp 'paquete.zip'
+    try {
+        $null = New-Item -ItemType Directory -Path (Join-Path $tmp 'output\state') -Force
+        Set-Content -LiteralPath $zip -Value 'zip sano' -Encoding ASCII
+
+        function Get-LastBundleMarkerPath { param([string] $OutputRootOverride = '') Join-Path $tmp 'output\state\last-bundle.json' }
+        function Get-CrmConfig { param([string] $OutputRootOverride = '') [PSCustomObject]@{ Url = 'https://crm.invalid'; Token = 't' } }
+        $script:envios = 0
+        function Send-BundleToCrm { param([string] $ZipPath, [string] $Url, [string] $Token)
+            $script:envios++
+            [PSCustomObject]@{ Ok = $true; Duplicate = $false; Key = 'k'; StatusCode = 201; Message = '' } }
+        # Y si algo esquivara el doble de arriba, que tampoco llegue a la red.
+        function Invoke-WebRequest { throw 'el smoke intento SALIR A LA RED' }
+        function Invoke-RestMethod { throw 'el smoke intento SALIR A LA RED' }
+        function Write-ActionAudit { param([string] $Action, [string] $Status, [string] $Summary) }
+        function Test-PctkInteractiveConsole { $true }
+        function Write-PctkWarn { param([string] $Message) }
+        function Write-PctkHint { param([string] $Message) }
+        function Write-PctkOk   { param([string] $Message) }
+        function Write-PctkWork { param([string] $Message) }
+        function Invoke-ExportClientLogs { throw 'fue por el camino viejo de empaquetar' }
+        function Invoke-UninstallToolkit { throw 'el handler lanzo el DESINSTALADOR en el smoke' }
+        # 'S' a todo: a subir y a "dejar PCTk instalado" (o sea, no desinstalar).
+        $script:preguntas = New-Object System.Collections.Generic.List[string]
+        function Read-Host { param([string] $Prompt) $script:preguntas.Add($Prompt); 'S' }
+
+        # ── Con pendiente: una sola pregunta de subir, y la subida sale igual ──
+        $null = Set-LastBundleMarker -ZipPath $zip -OutputRootOverride $tmp
+        function Invoke-CloseService { throw 'con el si al pendiente igual armo un paquete nuevo' }
+
+        $null = Invoke-ServiceClose
+        [string[]] $deSubir = @($script:preguntas | Where-Object { $_ -match 'Subir' })
+        if ($deSubir.Count -ne 1) {
+            throw ('con pendiente pregunto {0} veces si subir: {1}' -f $deSubir.Count, ($deSubir -join ' | '))
+        }
+        if ($script:envios -ne 1) { throw ('con pendiente: se esperaba 1 subida, hubo {0}' -f $script:envios) }
+
+        # ── Sin pendiente (paquete recien armado): sigue preguntando UNA vez ──
+        $script:preguntas.Clear()
+        $script:envios = 0
+        function Get-BundlePendienteDeSubir { param([string] $OutputRootOverride = '') $null }
+        function Invoke-CloseService { [PSCustomObject]@{ Status = 'OK'; ZipPath = $zip } }
+
+        $null = Invoke-ServiceClose
+        $deSubir = @($script:preguntas | Where-Object { $_ -match 'Subir' })
+        if ($deSubir.Count -ne 1) {
+            throw ('sin pendiente pregunto {0} veces si subir (tiene que ser 1): {1}' -f $deSubir.Count, ($deSubir -join ' | '))
+        }
+        if ($script:envios -ne 1) { throw ('sin pendiente: se esperaba 1 subida, hubo {0}' -f $script:envios) }
     } finally {
         Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
     }

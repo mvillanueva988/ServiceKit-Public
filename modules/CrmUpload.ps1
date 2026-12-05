@@ -483,6 +483,11 @@ function Invoke-CrmUploadOffer {
 
         En consola no interactiva (headless, un gate automatizado) se saltea sin
         preguntar: un Read-Host ahi colgaria el proceso esperando a nadie.
+    .PARAMETER YaConfirmado
+        #144: quien llama YA le pregunto al operador si subir (el [L] con un
+        paquete pendiente: "Subir ESE en vez de armar otro?"). Saltea la pregunta
+        de subir para no hacerla dos veces; el resto (codigo de conexion, login,
+        rechazo 422) sigue igual.
     .OUTPUTS
         [PSCustomObject] con lo que paso -- para los tests y el audit, no para
         decidir nada del cierre.
@@ -491,7 +496,8 @@ function Invoke-CrmUploadOffer {
     [OutputType([PSCustomObject])]
     param(
         [Parameter(Mandatory)] [string] $ZipPath,
-        [string] $OutputRootOverride = ''
+        [string] $OutputRootOverride = '',
+        [switch] $YaConfirmado
     )
 
     [PSCustomObject] $salida = [PSCustomObject]@{ Intentado = $false; Ok = $false; Motivo = '' }
@@ -509,12 +515,14 @@ function Invoke-CrmUploadOffer {
             }
         }
 
-        Write-Host ''
-        [string] $ans = (Read-Host '  Subir el paquete al CRM? [S/n]').Trim().ToUpperInvariant()
-        if ($ans -eq 'N') {
-            $salida.Motivo = 'el-operador-dijo-que-no'
-            Write-PctkHint '  Listo. El paquete queda en el Escritorio de esta PC.'
-            return $salida
+        if (-not $YaConfirmado) {
+            Write-Host ''
+            [string] $ans = (Read-Host '  Subir el paquete al CRM? [S/n]').Trim().ToUpperInvariant()
+            if ($ans -eq 'N') {
+                $salida.Motivo = 'el-operador-dijo-que-no'
+                Write-PctkHint '  Listo. El paquete queda en el Escritorio de esta PC.'
+                return $salida
+            }
         }
 
         $cfg = Get-CrmConfig -OutputRootOverride $OutputRootOverride
