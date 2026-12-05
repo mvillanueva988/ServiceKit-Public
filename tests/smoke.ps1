@@ -8231,7 +8231,7 @@ Test-SmokeFunction 'CrmUpload' 'con un paquete sin subir, el [L] ofrece ESE y no
         function Get-BundlePendienteDeSubir { [PSCustomObject]@{ ZipPath = $zip; ClosedAt = $hace7 } }
         function Write-PctkWarn { param([string] $Message) $script:enPantalla += $Message }
         function Write-PctkHint { param([string] $Message) $script:enPantalla += $Message }
-        function Invoke-CrmUploadOffer { param([string] $ZipPath, [string] $OutputRootOverride = '')
+        function Invoke-CrmUploadOffer { param([string] $ZipPath, [string] $OutputRootOverride = '', [switch] $YaConfirmado)
             $script:subidoDe = $ZipPath
             return [PSCustomObject]@{ Intentado = $true; Ok = $true; Motivo = '' } }
         function Invoke-CloseService { throw 'RE-EMPAQUETO teniendo un paquete sin subir' }

@@ -406,7 +406,9 @@ function Invoke-ServiceClose {
             [string] $ansPend = (Read-Host '  Subir ESE en vez de armar otro? [S/n]').Trim().ToUpperInvariant()
 
             if ($ansPend -ne 'N') {
-                $subidaPend = Invoke-CrmUploadOffer -ZipPath ([string]$pendiente.ZipPath)
+                # #144: -YaConfirmado porque la pregunta de subir ya se hizo
+                # arriba; sin el switch el operador contestaba lo mismo dos veces.
+                $subidaPend = Invoke-CrmUploadOffer -ZipPath ([string]$pendiente.ZipPath) -YaConfirmado
 
                 # #142: el CRM lo rechazo por roto (422). Ese ZIP ya no sirve, asi
                 # que en vez de terminar aca se sigue a armar el paquete nuevo de
