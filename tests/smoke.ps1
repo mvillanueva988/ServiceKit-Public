@@ -4832,7 +4832,7 @@ function Get-Smoke72MenuKeyLiteralHits {
     return [PSCustomObject]@{ Hits = [string[]] $hits.ToArray(); Scanned = [string[]] $scanned.ToArray() }
 }
 
-Test-SmokeFunction 'Router' '#72 guard: ninguna funcion del producto (core\, modules\, raiz) compara la eleccion del menu principal contra una tecla literal (AST)' {
+Test-SmokeFunction 'Router' '#72 guard: ninguna funcion del producto (core\, modules\, utils\, raiz) compara la eleccion del menu principal contra una tecla literal (AST)' {
     [string[]] $keys = @(@((Get-MainMenuSpec).Entradas) | Where-Object { $_.Tipo -eq 'Opcion' } | ForEach-Object { [string] $_.Tecla })
     if (@($keys | Where-Object { $_ -in @('X', 'U', 'L') }).Count -ne 3) { throw ('la tabla perdio X/U/L: {0}' -f ($keys -join ',')) }
     # Anti-vacuidad 1: el detector caza la forma vieja (if y switch) en un AST de muestra.
@@ -4842,12 +4842,14 @@ Test-SmokeFunction 'Router' '#72 guard: ninguna funcion del producto (core\, mod
     [int] $nMuestra = @((Get-Smoke72MenuKeyLiteralHits -Ast $muestra -Keys $keys -Source 'muestra').Hits).Count
     if ($nMuestra -ne 2) { throw ("el detector no caza la intercepcion hardcodeada en la muestra ({0} de 2)" -f $nMuestra) }
     # El barrido: el mismo que el guard de Read-PctkMenuChoice, preguntandole a las
-    # carpetas y no a una lista de archivos: core\, modules\ (recursivo) y los .ps1
-    # de la raiz. Hasta el cierre de #72 barria solo core\: una intercepcion por
-    # tecla literal en un modulo pasaba verde.
+    # carpetas y no a una lista de archivos: core\, modules\ (recursivo), utils\
+    # (recursivo: ahi viven la tabla y los lectores) y los .ps1 de la raiz. Hasta
+    # el cierre de #72 barria solo core\: una intercepcion por tecla literal en un
+    # modulo pasaba verde; hasta #143, lo mismo en utils\.
     $sources = [ordered]@{
         'core'    = @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'core') -Filter '*.ps1' -File)
         'modules' = @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'modules') -Filter '*.ps1' -File -Recurse)
+        'utils'   = @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'utils') -Filter '*.ps1' -File -Recurse)
         'raiz'    = @(Get-ChildItem -LiteralPath $repoRoot -Filter '*.ps1' -File)
     }
     [System.Collections.Generic.List[string]] $hits = [System.Collections.Generic.List[string]]::new()
@@ -4868,6 +4870,8 @@ Test-SmokeFunction 'Router' '#72 guard: ninguna funcion del producto (core\, mod
     }
     # Anti-vacuidad 3: el loop del menu principal tiene que estar entre lo barrido.
     if (-not $scanned.Contains('Show-MainMenu')) { throw ('el barrido no vio Show-MainMenu (vio: {0}): el guard quedaria verde por vacuidad' -f ($scanned -join ', ')) }
+    # #143: y el lector de la tabla en utils\ (Get-MainMenuRows llama a Get-MainMenuSpec).
+    if (-not $scanned.Contains('Get-MainMenuRows')) { throw ('el barrido no vio Get-MainMenuRows de utils\ (vio: {0}): utils\ quedaria afuera' -f ($scanned -join ', ')) }
     if ($hits.Count -gt 0) {
         throw ('intercepcion por tecla literal fuera de la tabla ({0}); la decide Salida en Get-MainMenuSpec -> {1}' -f $hits.Count, ($hits -join ' | '))
     }
@@ -4934,7 +4938,7 @@ function Get-Smoke72ChoiceLiteralHits {
     return [PSCustomObject]@{ Hits = [string[]] $hits.ToArray(); Scanned = [string[]] $scanned.ToArray() }
 }
 
-Test-SmokeFunction 'Router' '#72 guard: ninguna funcion del producto (core\, modules\, raiz) que llame a Read-PctkMenuChoice compara la eleccion contra una tecla literal (AST)' {
+Test-SmokeFunction 'Router' '#72 guard: ninguna funcion del producto (core\, modules\, utils\, raiz) que llame a Read-PctkMenuChoice compara la eleccion contra una tecla literal (AST)' {
     # Anti-vacuidad 1: el detector caza las formas viejas en un AST de muestra: if
     # directo, -in, switch sobre una derivada y la comparacion en linea; y no marca
     # lo que decide la tabla (Salida de la entrada) ni un comentario.
@@ -4956,21 +4960,30 @@ function Show-Muestra {
     if ($hm.Count -ne 4) { throw ("el detector cazo {0} de 4 en la muestra: {1}" -f $hm.Count, ($hm -join ' | ')) }
     # El barrido: todo lo de producto, preguntandole a las carpetas y no a una lista
     # de archivos (si el codigo se muda o aparece un menu nuevo, sigue guardando):
-    # core\, modules\ (recursivo: un submenu puede vivir en su modulo, como [F]) y
-    # los .ps1 de la raiz del repo.
-    [object[]] $files = @(
-        @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'core') -Filter '*.ps1' -File)
-        @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'modules') -Filter '*.ps1' -File -Recurse)
-        @(Get-ChildItem -LiteralPath $repoRoot -Filter '*.ps1' -File)
-    )
+    # core\, modules\ (recursivo: un submenu puede vivir en su modulo, como [F]),
+    # utils\ (recursivo: ahi viven los lectores y la tabla; hasta #143 no se
+    # barria) y los .ps1 de la raiz del repo.
+    $sources = [ordered]@{
+        'core'    = @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'core') -Filter '*.ps1' -File)
+        'modules' = @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'modules') -Filter '*.ps1' -File -Recurse)
+        'utils'   = @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'utils') -Filter '*.ps1' -File -Recurse)
+        'raiz'    = @(Get-ChildItem -LiteralPath $repoRoot -Filter '*.ps1' -File)
+    }
     [System.Collections.Generic.List[string]] $hits = [System.Collections.Generic.List[string]]::new()
     [System.Collections.Generic.List[string]] $scanned = [System.Collections.Generic.List[string]]::new()
-    foreach ($f in $files) {
-        $tk = $null; $pe = $null
-        $ast = [System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref] $tk, [ref] $pe)
-        $r = Get-Smoke72ChoiceLiteralHits -Ast $ast -Source ($f.FullName.Substring($repoRoot.Length).TrimStart('\'))
-        foreach ($h in @($r.Hits)) { [void] $hits.Add($h) }
-        foreach ($s in @($r.Scanned)) { [void] $scanned.Add($s) }
+    foreach ($src in $sources.Keys) {
+        # Anti-vacuidad por carpeta, igual que el guard del menu principal: cada
+        # carpeta del barrido aporta archivos con funciones.
+        [int] $fnCount = 0
+        foreach ($f in @($sources[$src])) {
+            $tk = $null; $pe = $null
+            $ast = [System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref] $tk, [ref] $pe)
+            $fnCount += @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)).Count
+            $r = Get-Smoke72ChoiceLiteralHits -Ast $ast -Source ($f.FullName.Substring($repoRoot.Length).TrimStart('\'))
+            foreach ($h in @($r.Hits)) { [void] $hits.Add($h) }
+            foreach ($s in @($r.Scanned)) { [void] $scanned.Add($s) }
+        }
+        if (@($sources[$src]).Count -eq 0 -or $fnCount -eq 0) { throw ('el barrido de {0} no vio archivos con funciones ({1} archivos, {2} funciones): el guard quedaria verde por vacuidad' -f $src, @($sources[$src]).Count, $fnCount) }
     }
     # Anti-vacuidad 2: los menus de seleccion unica tienen que estar entre lo barrido
     # ([T] no llama a Read-PctkMenuChoice: tiene su lector de seleccion multiple).
