@@ -2,6 +2,14 @@
 
 Registro de cambios de PCTk. Formato: Keep a Changelog + SemVer.
 
+## [2.16.1] - 2026-12-05
+
+Release: **el `[L]` pregunta una sola vez si subir el paquete pendiente**.
+
+### Fixed
+
+- **Con un paquete pendiente, el `[L]` ya no pregunta dos veces si subirlo**: al cerrar el servicio con un paquete del día anterior sin subir, PCTk preguntaba si subir ese en vez de armar otro y, al contestar que sí, volvía a preguntar si subirlo al CRM. Ahora la segunda pregunta no aparece. El cierre normal, sin pendiente, sigue preguntando una vez como antes.
+
 ## [2.16.0] - 2026-12-05
 
 Release: **el `[L]` deja de ofrecer un paquete que el CRM rechazó**. Si el CRM avisa que el ZIP llegó roto o incompleto, PCTk lo dice en llano, no lo vuelve a ofrecer en los cierres siguientes y sigue a armar el paquete nuevo del día.
