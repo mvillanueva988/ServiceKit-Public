@@ -4048,6 +4048,87 @@ Test-SmokeFunction 'ConsoleMenu' '#72 cierre handler: si Set-PctkConsoleCursor t
     }
 }
 
+# ─── #143: el [T] (Read-PctkMultiChoice) mueve el cursor por el seam ─────────
+# Mismo criterio que el test de arriba, para el lector de seleccion multiple:
+# el redibujo surgical (flecha, Espacio) mueve el cursor por Set-PctkConsoleCursor
+# y, si la consola no lo deja, el catch pide un redibujo completo. Corre el lector
+# REAL con una pantalla simulada de caracteres y una cola de teclas.
+function Invoke-Smoke143MultiKeys {
+    # Headers cuenta los renders del header (cada redibujo completo pasa por uno);
+    # Moves, las llamadas a Set-PctkConsoleCursor. -CursorThrows: el seam tira.
+    # Cuando la cola de teclas se vacia, el sondeo tira y el lector devuelve
+    # Action = 'fallback'.
+    param([object[]] $Keys = @(), [switch] $CursorThrows)
+    $scr = @{ X = 0; Y = 0; Lines = [System.Collections.Generic.List[string]]::new()
+              Keys = [System.Collections.Generic.Queue[object]]::new(); Headers = 0; Moves = 0 }
+    foreach ($k in $Keys) { $scr.Keys.Enqueue($k) }
+    function Write-Host {
+        param([Parameter(Position = 0)] $Object = '', $ForegroundColor, $BackgroundColor, [switch] $NoNewline)
+        [string] $plain = ([string]$Object) -replace '\x1b\[[0-9;?]*[A-Za-z]', ''
+        while ($scr.Lines.Count -le $scr.Y) { $scr.Lines.Add('') }
+        [string] $ln = $scr.Lines[$scr.Y].PadRight($scr.X + $plain.Length)
+        $scr.Lines[$scr.Y] = $ln.Substring(0, $scr.X) + $plain + $ln.Substring($scr.X + $plain.Length)
+        $scr.X += $plain.Length
+        if (-not $NoNewline) { $scr.Y++; $scr.X = 0 }
+    }
+    function Clear-Host { $scr.Lines.Clear(); $scr.X = 0; $scr.Y = 0 }
+    function Get-PctkConsoleCursorTop { return [int] $scr.Y }
+    function Get-PctkConsoleWindowHeight { return 30 }
+    function Set-PctkConsoleCursor {
+        param([int] $X, [int] $Y)
+        $scr.Moves++
+        if ($CursorThrows) { throw 'smoke143: SetCursorPosition no disponible' }
+        $scr.X = $X; $scr.Y = $Y
+    }
+    function Test-PctkConsoleResized { return $false }
+    function Test-PctkConsoleKeyAvailable {
+        if ($scr.Keys.Count -gt 0) { return $true }
+        throw 'smoke143: sin mas teclas'
+    }
+    function Read-PctkConsoleKey { return $scr.Keys.Dequeue() }
+    function Show-PctkMenuTooSmallNotice { throw 'smoke143: la consola simulada no tendria que quedar chica' }
+    [object[]] $items = @(
+        [PSCustomObject]@{ Label = '[ 1] Herramienta A          [diag        ] OK';    Color = 'Green' }
+        [PSCustomObject]@{ Label = '[ 2] Herramienta B          [bench       ] falta'; Color = 'DarkYellow' }
+        [PSCustomObject]@{ Label = '[ 3] Herramienta C          [sensores    ] falta'; Color = 'DarkYellow' }
+    )
+    [scriptblock] $rh = { Clear-Host; $scr.Headers++; Write-Host '  HERRAMIENTAS EXTERNAS' }
+    [bool] $vtBefore = $script:PctkVT
+    $script:PctkVT = $true
+    try {
+        $res = Read-PctkMultiChoice -Items $items -RenderHeader $rh -Checked ([bool[]]::new($items.Count)) -ActionKeys @('F', 'O', 'T')
+    } finally { $script:PctkVT = $vtBefore; $script:PctkBannerCompact = $false }
+    return [PSCustomObject]@{ Result = $res; Headers = [int] $scr.Headers; Moves = [int] $scr.Moves; Lines = [string[]] $scr.Lines.ToArray() }
+}
+
+Test-SmokeFunction 'ConsoleMenu' '#143 handler [T]: si Set-PctkConsoleCursor tira, Read-PctkMultiChoice cae a un redibujo completo y el resultado es el mismo' {
+    [object[]] $keys = @(
+        (New-Smoke72Key 'Down')
+        [ConsoleKeyInfo]::new([char]' ', [ConsoleKey]::Spacebar, $false, $false, $false)
+        (New-Smoke72Key 'Enter')
+    )
+    $ok  = Invoke-Smoke143MultiKeys -Keys $keys
+    $bad = Invoke-Smoke143MultiKeys -Keys $keys -CursorThrows
+    foreach ($run in @([PSCustomObject]@{ N = 'con cursor'; R = $ok }, [PSCustomObject]@{ N = 'cursor roto'; R = $bad })) {
+        $r = $run.R.Result
+        if ([string] $r.Action -cne 'submit') { throw ("{0}: Action '{1}'; esperado 'submit' (Abajo, Espacio, Enter)" -f $run.N, $r.Action) }
+        if ([int] $r.HiIdx -ne 1) { throw ("{0}: HiIdx {1}; esperado 1" -f $run.N, $r.HiIdx) }
+        [string] $chk = (@($r.Checked) | ForEach-Object { [int] [bool] $_ }) -join ''
+        if ($chk -ne '010') { throw ("{0}: Checked {1}; esperado 010 (solo el segundo marcado)" -f $run.N, $chk) }
+    }
+    # El seam se ejerce: con cursor, flecha y Espacio son redibujo surgical por
+    # Set-PctkConsoleCursor y el header se dibuja UNA vez.
+    if ($ok.Moves -eq 0) { throw 'Read-PctkMultiChoice no movio el cursor por Set-PctkConsoleCursor ([Console]::SetCursorPosition directo?): su fallback queda sin probar' }
+    if ($ok.Headers -ne 1) { throw ("con cursor el header se dibujo {0} veces; esperado 1 (redibujo surgical)" -f $ok.Headers) }
+    # El fallback: con el cursor roto, cada tecla que redibuja pide un redibujo completo.
+    if ($bad.Moves -eq 0) { throw 'con el cursor roto nadie llamo a Set-PctkConsoleCursor' }
+    if ($bad.Headers -le $ok.Headers) { throw ("cursor roto: el header se dibujo {0} veces, con cursor {1}: no hubo redibujo completo" -f $bad.Headers, $ok.Headers) }
+    [string] $sOk  = @($ok.Lines  | ForEach-Object { $_.TrimEnd() }) -join "`n"
+    [string] $sBad = @($bad.Lines | ForEach-Object { $_.TrimEnd() }) -join "`n"
+    if ($sOk -cne $sBad) { throw ("la pantalla del redibujo completo difiere de la del surgical:`n{0}`n---`n{1}" -f $sOk, $sBad) }
+    if ($sOk -notmatch '> \[x\] \[ 2\] Herramienta B') { throw ("la pantalla final no muestra la fila 2 resaltada y marcada:`n{0}" -f $sOk) }
+}
+
 Test-SmokeFunction 'ConsoleMenu' '#72 paso 4 handler: sin PRE el aviso va en la fila PRE del banner y no hay linea suelta' {
     $p = Get-SmokeMenuPhoto -Width 120 -Height 30
     [string] $txt = @($p.Lines) -join "`n"
