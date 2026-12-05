@@ -8045,6 +8045,102 @@ Test-SmokeFunction 'CrmUpload' 'decir que NO al pendiente vuelve a empaquetar (n
     }
 }
 
+Test-SmokeFunction 'CrmUpload' '#142: un ZIP que el CRM rechazo (422) el [L] no lo vuelve a ofrecer' {
+    # El defecto: el CRM valida el ZIP desde #110 y contesta 422 si llego roto o
+    # truncado. Ese ZIP seguia figurando como "pendiente" y el [L] lo ofrecia en
+    # CADA cierre, para siempre, hasta que alguien armara otro a mano.
+    #
+    # Corre por el HANDLER (Invoke-ServiceClose) con el marcador REAL en disco:
+    # Get-BundlePendienteDeSubir, Invoke-CrmUploadOffer y la marca son los de
+    # produccion. Lo unico shadoweado es el borde: la red (Send-BundleToCrm), la
+    # conexion guardada, el teclado y la ruta del marcador (a una carpeta temporal,
+    # para no tocar el output\state del toolkit donde corre el smoke).
+    [string] $tmp = Join-Path $env:TEMP ('pctk-smoke-142-{0}' -f ([guid]::NewGuid().ToString('N').Substring(0,8)))
+    # El nombre NO puede contener las palabras que se buscan en pantalla
+    # ('roto', 'nuevo'): se imprime el nombre del ZIP y el assert pasaria solo.
+    [string] $zip = Join-Path $tmp 'paquete-422.zip'
+    try {
+        $null = New-Item -ItemType Directory -Path (Join-Path $tmp 'output\state') -Force
+        Set-Content -LiteralPath $zip -Value 'zip truncado' -Encoding ASCII
+        $null = Set-LastBundleMarker -ZipPath $zip -OutputRootOverride $tmp
+
+        function Get-LastBundleMarkerPath { param([string] $OutputRootOverride = '') Join-Path $tmp 'output\state\last-bundle.json' }
+        function Get-CrmConfig { param([string] $OutputRootOverride = '') [PSCustomObject]@{ Url = 'https://crm.invalid'; Token = 't' } }
+        $script:envios = 0
+        function Send-BundleToCrm { param([string] $ZipPath, [string] $Url, [string] $Token)
+            $script:envios++
+            [PSCustomObject]@{ Ok = $false; Duplicate = $false; Key = ''; StatusCode = 422
+                               Message = 'El paquete llego incompleto o no es un ZIP valido.' } }
+        function Write-ActionAudit { param([string] $Action, [string] $Status, [string] $Summary) }
+        function Test-PctkInteractiveConsole { $true }
+        $script:enPantalla = @()
+        function Write-PctkWarn { param([string] $Message) $script:enPantalla += $Message }
+        function Write-PctkHint { param([string] $Message) $script:enPantalla += $Message }
+        $script:empaqueto = 0
+        # 'ERROR' para que el handler corte ahi: lo que se mide es QUE fue a armar uno nuevo.
+        function Invoke-CloseService { $script:empaqueto++; [PSCustomObject]@{ Status = 'ERROR' } }
+        function Invoke-ExportClientLogs { throw 'fue por el camino viejo de empaquetar' }
+        function Invoke-UninstallToolkit { throw 'el handler lanzo el DESINSTALADOR en el smoke' }
+        function Read-Host { param([string] $Prompt) 'S' }
+
+        # ── Primera pasada: se ofrece el pendiente, se sube, el CRM lo rechaza ──
+        $null = Invoke-ServiceClose
+        if ($script:envios -ne 1) { throw ('primera pasada: se esperaba 1 envio, hubo {0}' -f $script:envios) }
+
+        [string] $todo = $script:enPantalla -join ' | '
+        if ($todo -notmatch 'roto')        { throw ('no le dice al operador que el paquete esta roto: {0}' -f $todo) }
+        if ($todo -notmatch 'uno nuevo')   { throw ('no le dice que hay que armar uno nuevo: {0}' -f $todo) }
+        if ($script:empaqueto -ne 1)       { throw 'despues del rechazo no siguio a armar un paquete nuevo' }
+        if (-not (Test-Path -LiteralPath $zip -PathType Leaf)) { throw 'borro el ZIP rechazado (tiene que quedar como evidencia)' }
+
+        # ── Segunda pasada: ese ZIP ya NO es pendiente ──
+        $script:enPantalla = @()
+        $script:empaqueto  = 0
+        $null = Invoke-ServiceClose
+        if ($script:envios -ne 1) { throw ('segunda pasada: volvio a ofrecer y subir el ZIP rechazado ({0} envios)' -f $script:envios) }
+        if (($script:enPantalla -join ' | ') -match 'todavia no subiste') { throw 'segunda pasada: lo volvio a ofrecer como pendiente' }
+        if ($script:empaqueto -ne 1) { throw 'segunda pasada: no fue derecho a armar un paquete nuevo' }
+    } finally {
+        Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+Test-SmokeFunction 'CrmUpload' '#142: un 500 o la red caida NO marcan el ZIP como rechazado (son reintentables)' {
+    [string] $tmp = Join-Path $env:TEMP ('pctk-smoke-142r-{0}' -f ([guid]::NewGuid().ToString('N').Substring(0,8)))
+    [string] $zip = Join-Path $tmp 'paquete.zip'
+    try {
+        $null = New-Item -ItemType Directory -Path (Join-Path $tmp 'output\state') -Force
+        Set-Content -LiteralPath $zip -Value 'zip sano' -Encoding ASCII
+
+        function Get-LastBundleMarkerPath { param([string] $OutputRootOverride = '') Join-Path $tmp 'output\state\last-bundle.json' }
+        function Get-CrmConfig { param([string] $OutputRootOverride = '') [PSCustomObject]@{ Url = 'https://crm.invalid'; Token = 't' } }
+        function Write-ActionAudit { param([string] $Action, [string] $Status, [string] $Summary) }
+        function Test-PctkInteractiveConsole { $true }
+        function Write-PctkWarn { param([string] $Message) }
+        function Write-PctkHint { param([string] $Message) }
+        function Invoke-CloseService { throw 'RE-EMPAQUETO por un fallo reintentable' }
+        function Invoke-ExportClientLogs { throw 'RE-EMPAQUETO por un fallo reintentable' }
+        function Invoke-UninstallToolkit { throw 'el handler lanzo el DESINSTALADOR en el smoke' }
+        function Read-Host { param([string] $Prompt) 'S' }
+
+        # 500 = el servidor se cayo; 0 = no se llego (sin internet); 302 = login de Access.
+        foreach ($code in @(500, 0, 302)) {
+            $null = Set-LastBundleMarker -ZipPath $zip -OutputRootOverride $tmp
+            $script:codigo = $code
+            function Send-BundleToCrm { param([string] $ZipPath, [string] $Url, [string] $Token)
+                [PSCustomObject]@{ Ok = $false; Duplicate = $false; Key = ''; StatusCode = $script:codigo
+                                   Message = 'fallo reintentable' } }
+
+            $null = Invoke-ServiceClose
+            $p = Get-BundlePendienteDeSubir -OutputRootOverride $tmp
+            if ($null -eq $p) { throw ('con codigo {0} el ZIP dejo de ser pendiente: se pierde el reintento' -f $code) }
+            if ($p.ZipPath -ne $zip) { throw ('con codigo {0} el pendiente cambio de ruta' -f $code) }
+        }
+    } finally {
+        Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
 Test-SmokeFunction 'ServiceState' 'el marcador distingue "hecho" de "subido"' {
     [string] $tmp = Join-Path $env:TEMP ('pctk-smoke-mk-{0}' -f ([guid]::NewGuid().ToString('N').Substring(0,8)))
     [string] $zip = Join-Path $tmp 'paquete.zip'
@@ -8076,6 +8172,36 @@ Test-SmokeFunction 'ServiceState' 'el marcador distingue "hecho" de "subido"' {
         if ($null -ne (Get-BundlePendienteDeSubir -OutputRootOverride $tmp)) {
             throw 'ofrecio subir un ZIP que ya no esta'
         }
+    } finally {
+        Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+Test-SmokeFunction 'ServiceState' '#142: el rechazo marca SOLO ese ZIP y no rompe lo que lee el [U]' {
+    [string] $tmp = Join-Path $env:TEMP ('pctk-smoke-142m-{0}' -f ([guid]::NewGuid().ToString('N').Substring(0,8)))
+    [string] $viejo = Join-Path $tmp 'viejo.zip'
+    [string] $nuevo = Join-Path $tmp 'nuevo.zip'
+    try {
+        $null = New-Item -ItemType Directory -Path (Join-Path $tmp 'output\state') -Force
+        Set-Content -LiteralPath $viejo -Value 'x' -Encoding ASCII
+        Set-Content -LiteralPath $nuevo -Value 'y' -Encoding ASCII
+
+        # Entre medio se armo otro paquete: el rechazo del viejo no tapa al nuevo.
+        $null = Set-LastBundleMarker -ZipPath $nuevo -OutputRootOverride $tmp
+        if (Set-BundleRejectedMarker -ZipPath $viejo -OutputRootOverride $tmp) { throw 'marco como rechazado un ZIP que no es el del marcador' }
+        if ($null -eq (Get-BundlePendienteDeSubir -OutputRootOverride $tmp)) { throw 'el rechazo de otro ZIP tapo al pendiente actual' }
+
+        if (-not (Set-BundleRejectedMarker -ZipPath $nuevo -OutputRootOverride $tmp)) { throw 'no pudo anotar el rechazo' }
+        if ($null -ne (Get-BundlePendienteDeSubir -OutputRootOverride $tmp)) { throw 'rechazado y sigue pendiente' }
+
+        $m = Get-LastBundleMarker -OutputRootOverride $tmp
+        if ([string]$m.zip_path -ne $nuevo) { throw 'se perdio zip_path' }
+        if (-not (Test-BundleAlreadyTaken -OutputRootOverride $tmp)) { throw 'el [U] dejo de ver el marcador' }
+        if (-not (Test-Path -LiteralPath $nuevo -PathType Leaf)) { throw 'borro el ZIP rechazado' }
+
+        # Un paquete nuevo arranca limpio: la marca no se hereda.
+        $null = Set-LastBundleMarker -ZipPath $viejo -OutputRootOverride $tmp
+        if ($null -eq (Get-BundlePendienteDeSubir -OutputRootOverride $tmp)) { throw 'el paquete nuevo heredo el rechazo del anterior' }
     } finally {
         Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
     }
