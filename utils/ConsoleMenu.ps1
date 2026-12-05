@@ -1223,12 +1223,16 @@ function Read-PctkMultiChoice {
                     $viewEnd = $count - 1
                 }
 
+                # #143: el cursor, el teclado y el movimiento del cursor van por los
+                # seams (Get-PctkConsoleCursorTop, Test-PctkConsoleKeyAvailable,
+                # Read-PctkConsoleKey, Set-PctkConsoleCursor), igual que en
+                # Read-PctkMenuChoice: el smoke corre este lector real con teclas.
                 for ([int] $i = $viewTop; $i -le $viewEnd; $i++) {
-                    $itemY[$i] = [Console]::CursorTop
+                    $itemY[$i] = Get-PctkConsoleCursorTop
                     Write-MultiRow -IsChecked $Checked[$i] -Item $Items[$i] -Hi ($i -eq $hiIdx)
                 }
                 Write-Host ''
-                $legendY = [Console]::CursorTop
+                $legendY = Get-PctkConsoleCursorTop
                 [string] $legend = $LegendLine
                 if ($layoutMode -eq 'Paged') {
                     $legend = ('{0}  (mostrando {1}-{2} de {3})' -f $LegendLine, ($viewTop + 1), ($viewEnd + 1), $count)
@@ -1248,14 +1252,14 @@ function Read-PctkMultiChoice {
             $key = $null
             [bool] $resized = $false
             try {
-                while (-not [Console]::KeyAvailable) {
+                while (-not (Test-PctkConsoleKeyAvailable)) {
                     if (Test-PctkConsoleResized -LastWidth $lastW -LastHeight $lastH -LastBufferWidth $lastBW) {
                         $resized = $true
                         break
                     }
                     Start-Sleep -Milliseconds 80
                 }
-                if (-not $resized) { $key = [Console]::ReadKey($true) }
+                if (-not $resized) { $key = Read-PctkConsoleKey }
             }
             catch { return [PSCustomObject]@{ Action = 'fallback'; Checked = $Checked; HiIdx = $hiIdx } }
 
