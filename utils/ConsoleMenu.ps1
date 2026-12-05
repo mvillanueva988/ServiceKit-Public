@@ -1286,9 +1286,9 @@ function Read-PctkMultiChoice {
                         $full = $true
                     } else {
                         try {
-                            [Console]::SetCursorPosition(0, $itemY[$old]);   Write-MultiRow -IsChecked $Checked[$old]   -Item $Items[$old]   -Hi $false
-                            [Console]::SetCursorPosition(0, $itemY[$hiIdx]); Write-MultiRow -IsChecked $Checked[$hiIdx] -Item $Items[$hiIdx] -Hi $true
-                            [Console]::SetCursorPosition(0, $legendY)
+                            Set-PctkConsoleCursor -X 0 -Y $itemY[$old];   Write-MultiRow -IsChecked $Checked[$old]   -Item $Items[$old]   -Hi $false
+                            Set-PctkConsoleCursor -X 0 -Y $itemY[$hiIdx]; Write-MultiRow -IsChecked $Checked[$hiIdx] -Item $Items[$hiIdx] -Hi $true
+                            Set-PctkConsoleCursor -X 0 -Y $legendY
                         } catch { $full = $true }
                     }
                 }
@@ -1301,8 +1301,8 @@ function Read-PctkMultiChoice {
                 $buffer = ''
                 $Checked[$hiIdx] = -not $Checked[$hiIdx]
                 try {
-                    [Console]::SetCursorPosition(0, $itemY[$hiIdx]); Write-MultiRow -IsChecked $Checked[$hiIdx] -Item $Items[$hiIdx] -Hi $true
-                    [Console]::SetCursorPosition(0, $legendY)
+                    Set-PctkConsoleCursor -X 0 -Y $itemY[$hiIdx]; Write-MultiRow -IsChecked $Checked[$hiIdx] -Item $Items[$hiIdx] -Hi $true
+                    Set-PctkConsoleCursor -X 0 -Y $legendY
                 } catch { $full = $true }
                 continue
             }
@@ -1337,9 +1337,9 @@ function Read-PctkMultiChoice {
                             $full = $true
                         } else {
                             try {
-                                if ($old -ne $hiIdx) { [Console]::SetCursorPosition(0, $itemY[$old]); Write-MultiRow -IsChecked $Checked[$old] -Item $Items[$old] -Hi $false }
-                                [Console]::SetCursorPosition(0, $itemY[$hiIdx]); Write-MultiRow -IsChecked $Checked[$hiIdx] -Item $Items[$hiIdx] -Hi $true
-                                [Console]::SetCursorPosition(0, $legendY)
+                                if ($old -ne $hiIdx) { Set-PctkConsoleCursor -X 0 -Y $itemY[$old]; Write-MultiRow -IsChecked $Checked[$old] -Item $Items[$old] -Hi $false }
+                                Set-PctkConsoleCursor -X 0 -Y $itemY[$hiIdx]; Write-MultiRow -IsChecked $Checked[$hiIdx] -Item $Items[$hiIdx] -Hi $true
+                                Set-PctkConsoleCursor -X 0 -Y $legendY
                             } catch { $full = $true }
                         }
                         $handled = $true; break
@@ -1352,9 +1352,9 @@ function Read-PctkMultiChoice {
                                 $full = $true
                             } else {
                                 try {
-                                    if ($old -ne $hiIdx) { [Console]::SetCursorPosition(0, $itemY[$old]); Write-MultiRow -IsChecked $Checked[$old] -Item $Items[$old] -Hi $false }
-                                    [Console]::SetCursorPosition(0, $itemY[$hiIdx]); Write-MultiRow -IsChecked $Checked[$hiIdx] -Item $Items[$hiIdx] -Hi $true
-                                    [Console]::SetCursorPosition(0, $legendY)
+                                    if ($old -ne $hiIdx) { Set-PctkConsoleCursor -X 0 -Y $itemY[$old]; Write-MultiRow -IsChecked $Checked[$old] -Item $Items[$old] -Hi $false }
+                                    Set-PctkConsoleCursor -X 0 -Y $itemY[$hiIdx]; Write-MultiRow -IsChecked $Checked[$hiIdx] -Item $Items[$hiIdx] -Hi $true
+                                    Set-PctkConsoleCursor -X 0 -Y $legendY
                                 } catch { $full = $true }
                             }
                         }
