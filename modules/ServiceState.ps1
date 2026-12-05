@@ -430,17 +430,74 @@ function Set-BundleUploadedMarker {
     }
 }
 
+function Set-BundleRejectedMarker {
+    <#
+    .SYNOPSIS
+        Anota en el marcador que el CRM RECHAZO ese paquete (HTTP 422: el ZIP
+        llego truncado o no es un ZIP valido; lo valida el servidor desde #110).
+
+        POR QUE EXISTE (#142): sin esta marca, un ZIP roto seguia contando como
+        "pendiente de subir" y el [L] lo volvia a ofrecer en CADA cierre, para
+        siempre: reintentar no lo arregla, el archivo esta roto. Solo el 422
+        marca; un 5xx, la red caida o el login de Access son reintentables y
+        quien llama no tiene que llamar a esto por ellos.
+
+        Solo marca si el marcador habla de ESE ZIP: si entre medio se armo otro
+        paquete, el rechazo del viejo no puede tapar al nuevo. El ZIP NO se
+        borra: queda en el Escritorio como evidencia.
+
+        Mismo mecanismo que Set-BundleUploadedMarker: lee y reescribe
+        conservando lo que habia (el [U] lee el mismo archivo).
+    .OUTPUTS
+        [bool] $true si quedo anotado.
+    #>
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param(
+        [Parameter(Mandatory)] [string] $ZipPath,
+        [string] $OutputRootOverride = '',
+        [string] $RejectedAtOverride = ''
+    )
+
+    $marker = Get-LastBundleMarker -OutputRootOverride $OutputRootOverride
+    if ($null -eq $marker) { return $false }
+    if ($null -eq $marker.PSObject.Properties['zip_path']) { return $false }
+    if (-not [string]::Equals([string]$marker.zip_path, $ZipPath, [System.StringComparison]::OrdinalIgnoreCase)) {
+        return $false
+    }
+
+    [string] $cuando = ''
+    if ([string]::IsNullOrEmpty($RejectedAtOverride)) {
+        $cuando = (Get-Date).ToString('yyyy-MM-ddTHH:mm:sszzz')
+    } else {
+        $cuando = $RejectedAtOverride
+    }
+
+    try {
+        $marker | Add-Member -NotePropertyName 'rechazado_en' -NotePropertyValue $cuando -Force
+        [string] $path = Get-LastBundleMarkerPath -OutputRootOverride $OutputRootOverride
+        ($marker | ConvertTo-Json -Depth 3) | Out-File -FilePath $path -Encoding UTF8 -ErrorAction Stop
+        return $true
+    } catch {
+        # Perderla no rompe nada: el [L] vuelve a ofrecer el ZIP y el CRM lo
+        # vuelve a rechazar. Molesto, no destructivo.
+        return $false
+    }
+}
+
 function Get-BundlePendienteDeSubir {
     <#
     .SYNOPSIS
         El paquete de ESTA PC que existe en disco y todavia NO viajo al CRM.
         $null si no hay ninguno.
 
-        LAS TRES CONDICIONES SON LAS TRES NECESARIAS:
+        LAS CUATRO CONDICIONES SON LAS CUATRO NECESARIAS:
         · de esta PC   -- un marcador de otro cliente no se ofrece jamas;
         · el ZIP existe -- si el operador ya se lo llevo y lo borro, ofrecer
                           subir un archivo que no esta seria una promesa vacia;
-        · sin subir     -- si ya viajo, no hay nada que reintentar.
+        · sin subir     -- si ya viajo, no hay nada que reintentar;
+        · sin rechazar  -- si el CRM lo rechazo por roto (422, #142),
+                          reintentarlo no lo arregla: hay que armar otro.
     .OUTPUTS
         [PSCustomObject] con ZipPath y ClosedAt, o $null.
     #>
@@ -457,6 +514,11 @@ function Get-BundlePendienteDeSubir {
 
     if ($null -ne $marker.PSObject.Properties['subido_en'] -and
         -not [string]::IsNullOrWhiteSpace([string]$marker.subido_en)) {
+        return $null
+    }
+
+    if ($null -ne $marker.PSObject.Properties['rechazado_en'] -and
+        -not [string]::IsNullOrWhiteSpace([string]$marker.rechazado_en)) {
         return $null
     }
 
