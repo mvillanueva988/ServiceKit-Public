@@ -3805,9 +3805,11 @@ function Invoke-Smoke72ColumnKeys {
     # con la cola de teclas $Keys. Cuando la cola se vacia guarda la pantalla
     # (Snap) y sale por el fallback plano: Read-Host devuelve '<fallback>', asi
     # un Result '<FALLBACK>' dice que ninguna tecla eligio.
-    param([Parameter(Mandatory)] [object] $Spec, [object[]] $Keys = @(), [int] $WinW = 120, [int] $WinH = 30)
+    # -CursorThrows: Set-PctkConsoleCursor tira (consola que no deja mover el
+    # cursor). Clears cuenta los Clear-Host (cada redibujo completo pasa por uno).
+    param([Parameter(Mandatory)] [object] $Spec, [object[]] $Keys = @(), [int] $WinW = 120, [int] $WinH = 30, [switch] $CursorThrows)
     $scr = @{ X = 0; Y = 0; W = $WinW; H = $WinH; Lines = [System.Collections.Generic.List[string]]::new()
-              Keys = [System.Collections.Generic.Queue[object]]::new(); Snap = $null }
+              Keys = [System.Collections.Generic.Queue[object]]::new(); Snap = $null; Clears = 0 }
     foreach ($k in $Keys) { $scr.Keys.Enqueue($k) }
     function Write-Host {
         param([Parameter(Position = 0)] $Object = '', $ForegroundColor, $BackgroundColor, [switch] $NoNewline)
@@ -3818,11 +3820,15 @@ function Invoke-Smoke72ColumnKeys {
         $scr.X += $plain.Length
         if (-not $NoNewline) { $scr.Y++; $scr.X = 0 }
     }
-    function Clear-Host { $scr.Lines.Clear(); $scr.X = 0; $scr.Y = 0 }
+    function Clear-Host { $scr.Lines.Clear(); $scr.X = 0; $scr.Y = 0; $scr.Clears++ }
     function Get-PctkConsoleCursorTop { return [int] $scr.Y }
     function Get-PctkConsoleWindowHeight { return [int] $scr.H }
     function Get-PctkConsoleWindowWidth { return [int] $scr.W }
-    function Set-PctkConsoleCursor { param([int] $X, [int] $Y) $scr.X = $X; $scr.Y = $Y }
+    function Set-PctkConsoleCursor {
+        param([int] $X, [int] $Y)
+        if ($CursorThrows) { throw 'smoke72c: SetCursorPosition no disponible' }
+        $scr.X = $X; $scr.Y = $Y
+    }
     function Test-PctkInteractiveConsole { return $true }
     function Test-PctkConsoleResized { return $false }
     function Test-PctkConsoleKeyAvailable {
@@ -3839,7 +3845,7 @@ function Invoke-Smoke72ColumnKeys {
         [string] $r = Read-PctkMenuChoice -Rows (ConvertTo-PctkMenuRows -Spec $Spec) -RenderHeader $rh
     } finally { $script:PctkVT = $vtBefore; $script:PctkBannerCompact = $false }
     if ($null -eq $scr.Snap) { $scr.Snap = [string[]] $scr.Lines.ToArray() }
-    return [PSCustomObject]@{ Result = $r; Snap = [string[]] $scr.Snap }
+    return [PSCustomObject]@{ Result = $r; Snap = [string[]] $scr.Snap; Clears = [int] $scr.Clears }
 }
 
 function New-Smoke72Key {
@@ -3935,6 +3941,111 @@ Test-SmokeFunction 'ConsoleMenu' '#72 paso 4 handler: la linea de aclaracion sig
     $r = Invoke-Smoke72ColumnKeys -Spec $spec -Keys @((New-Smoke72Key 'Down'), (New-Smoke72Key 'Down'))
     $acl = (Get-Smoke72AclLine -Lines $r.Snap).TrimEnd()
     if ($acl -ne '') { throw ("con [3] (sin aclaracion) la linea dice '{0}'; esperada vacia" -f $acl) }
+}
+
+function Assert-Smoke72PagedTwoColumns {
+    # #72 cierre: el paginado en dos columnas (a 120x30 no se activa). Recorre el
+    # menu entero con flechas abajo en una ventana de $WinH filas y junta cada
+    # pagina por su rango ('mostrando a-b de N'). Verifica que:
+    #   - cada pagina entra en el alto (la linea de ayuda, con su newline, no pasa
+    #     de la fila WinH-2: la reserva de #46) y dibuja exactamente b-a+1 lineas;
+    #   - la opcion resaltada esta siempre a la vista;
+    #   - la misma linea de la grilla se ve igual en todas las paginas que la muestran;
+    #   - entre todas las paginas se ven las N lineas, y en ellas cada tecla de la
+    #     tabla aparece UNA vez, en su columna (x = 0 o x = 60) y en el orden de la tabla.
+    param([Parameter(Mandatory)] [object] $Spec, [Parameter(Mandatory)] [int] $WinH, [string] $Ctx)
+    # Lo esperado sale de la tabla: la columna derecha arranca en la fila Columna.
+    [object[]] $rows = @(ConvertTo-PctkMenuRows -Spec $Spec)
+    [object[]] $left = @(); [object[]] $right = @()
+    foreach ($r in $rows) {
+        if ($right.Count -gt 0 -or ($null -ne $r.PSObject.Properties['Columna'] -and [bool] $r.Columna)) { $right += $r } else { $left += $r }
+    }
+    [string[]] $expL = @($left | Where-Object { $_.Kind -eq 'Item' } | ForEach-Object { [string] $_.Key })
+    [string[]] $expR = @($right | Where-Object { $_.Kind -eq 'Item' } | ForEach-Object { [string] $_.Key })
+    if ($expL.Count -eq 0 -or $expR.Count -eq 0) { throw ("{0}: la tabla no tiene corte de columna" -f $Ctx) }
+    [int] $n = [Math]::Max(@($left | Where-Object { $_.Kind -ne 'Spacer' }).Count, @($right | Where-Object { $_.Kind -ne 'Spacer' }).Count)
+    [string[]] $order = @($rows | Where-Object { $_.Kind -eq 'Item' } | ForEach-Object { [string] $_.Key })
+
+    $grid = @{}
+    $tops = [System.Collections.Generic.HashSet[int]]::new()
+    for ([int] $k = 0; $k -lt $order.Count; $k++) {
+        [object[]] $keys = @()
+        if ($k -gt 0) { $keys = @(1..$k | ForEach-Object { New-Smoke72Key 'Down' }) }
+        $run = Invoke-Smoke72ColumnKeys -Spec $Spec -WinH $WinH -Keys $keys
+        [string[]] $snap = @($run.Snap)
+        [string] $at = ("{0} H={1} con [{2}] resaltada" -f $Ctx, $WinH, $order[$k])
+        [int[]] $hint = @(for ([int] $i = 0; $i -lt $snap.Count; $i++) { if ($snap[$i] -match 'mostrando \d+-\d+ de \d+') { $i } })
+        if ($hint.Count -ne 1) { throw ("{0}: {1} lineas 'mostrando'; el menu no pagino" -f $at, $hint.Count) }
+        [int] $h = $hint[0]
+        if ($h -gt ($WinH - 2) -or $snap.Count -gt ($WinH - 1)) { throw ("{0}: la pagina no entra en el alto (ayuda en la fila {1}, {2} lineas; max fila {3})" -f $at, $h, $snap.Count, ($WinH - 2)) }
+        $m = [regex]::Match($snap[$h], 'mostrando (\d+)-(\d+) de (\d+)')
+        [int] $a = [int] $m.Groups[1].Value; [int] $b = [int] $m.Groups[2].Value
+        if ([int] $m.Groups[3].Value -ne $n) { throw ("{0}: 'de {1}', la grilla tiene {2} lineas" -f $at, $m.Groups[3].Value, $n) }
+        [int] $cnt = $b - $a + 1
+        if ($a -lt 1 -or $b -gt $n -or $cnt -lt 3) { throw ("{0}: rango invalido {1}-{2} de {3}" -f $at, $a, $b, $n) }
+        [void] $tops.Add($a)
+        # Debajo de la grilla: linea en blanco, aclaracion, ayuda. Arriba: blanco o la caja del banner.
+        if ($snap[$h - 2].Trim() -ne '') { throw ("{0}: la pagina dibujo una linea de mas: '{1}'" -f $at, $snap[$h - 2].TrimEnd()) }
+        [int] $first = $h - 2 - $cnt
+        if ($first -lt 1 -or ($snap[$first - 1].Trim() -ne '' -and -not $snap[$first - 1].Contains([string][char]0x255A))) {
+            throw ("{0}: arriba de las {1} lineas de la pagina hay otra linea de menu: '{2}'" -f $at, $cnt, $snap[[Math]::Max(0, $first - 1)].TrimEnd())
+        }
+        [string[]] $page = @($snap[$first..($h - 3)])
+        if (@($page | Where-Object { $_ -match ('> \[' + [regex]::Escape($order[$k]) + '\] ') }).Count -ne 1) { throw ("{0}: la opcion resaltada no esta a la vista en {1}-{2}" -f $at, $a, $b) }
+        for ([int] $i = 0; $i -lt $cnt; $i++) {
+            [char[]] $c = $page[$i].TrimEnd().ToCharArray()
+            if ($c.Length -gt 0 -and $c[0] -eq '>') { $c[0] = ' ' }
+            if ($c.Length -gt 60 -and $c[60] -eq '>') { $c[60] = ' ' }
+            [string] $norm = (-join $c)
+            [int] $idx = $a + $i
+            if ($grid.ContainsKey($idx) -and $grid[$idx] -ne $norm) { throw ("{0}: la linea {1} de la grilla cambia entre paginas: '{2}' vs '{3}'" -f $at, $idx, $grid[$idx], $norm) }
+            $grid[$idx] = $norm
+        }
+    }
+    if ($tops.Count -lt 2) { throw ("{0} H={1}: la ventana nunca se deslizo (paginas desde: {2})" -f $Ctx, $WinH, (@($tops) -join ',')) }
+    [System.Collections.Generic.List[string]] $gotL = [System.Collections.Generic.List[string]]::new()
+    [System.Collections.Generic.List[string]] $gotR = [System.Collections.Generic.List[string]]::new()
+    for ([int] $idx = 1; $idx -le $n; $idx++) {
+        if (-not $grid.ContainsKey($idx)) { throw ("{0} H={1}: la linea {2} de {3} no se mostro en ninguna pagina" -f $Ctx, $WinH, $idx, $n) }
+        foreach ($mk in @([regex]::Matches($grid[$idx], '\[([^\]\s]{1,3})\] '))) {
+            [string] $key = $mk.Groups[1].Value
+            if ($order -notcontains $key) { continue }
+            if ($mk.Index -eq 2) { $gotL.Add($key) }
+            elseif ($mk.Index -eq 62) { $gotR.Add($key) }
+            else { throw ("{0} H={1}: [{2}] dibujada en la columna {3} (esperado x=0 o x=60): '{4}'" -f $Ctx, $WinH, $key, ($mk.Index - 2), $grid[$idx]) }
+        }
+    }
+    if (($gotL -join ',') -cne ($expL -join ',')) { throw ("{0} H={1}: columna izquierda paginada [{2}]; la tabla dice [{3}]" -f $Ctx, $WinH, ($gotL -join ','), ($expL -join ',')) }
+    if (($gotR -join ',') -cne ($expR -join ',')) { throw ("{0} H={1}: columna derecha paginada [{2}]; la tabla dice [{3}]" -f $Ctx, $WinH, ($gotR -join ','), ($expR -join ',')) }
+}
+
+Test-SmokeFunction 'ConsoleMenu' '#72 cierre handler: dos columnas paginadas (principal y [A], alto chico) no pierden ni duplican entradas y cada pagina entra en el alto' {
+    # 19 = el alto minimo que pagina (3 lineas por pagina con el banner compacto);
+    # 23 y 24 = paginas intermedias. A 120x30 no se pagina (ver los tests de arriba).
+    Assert-Smoke72PagedTwoColumns -Spec (Get-MainMenuSpec) -WinH 19 -Ctx 'principal'
+    Assert-Smoke72PagedTwoColumns -Spec (Get-MainMenuSpec) -WinH 23 -Ctx 'principal'
+    Assert-Smoke72PagedTwoColumns -Spec (Get-IndividualActionSpec) -WinH 19 -Ctx '[A]'
+    Assert-Smoke72PagedTwoColumns -Spec (Get-IndividualActionSpec) -WinH 24 -Ctx '[A]'
+}
+
+Test-SmokeFunction 'ConsoleMenu' '#72 cierre handler: si Set-PctkConsoleCursor tira, la flecha cae a un redibujo completo y la pantalla queda igual que con cursor' {
+    # Read-PctkMenuChoice mueve el resaltado con un redibujo surgical (cursor a la
+    # celda); si la consola no deja mover el cursor, el catch pide un redibujo
+    # completo para el proximo frame. En dos columnas (120) y en una (99).
+    $spec = Get-MainMenuSpec
+    foreach ($w in @(120, 99)) {
+        $ok  = Invoke-Smoke72ColumnKeys -Spec $spec -WinW $w -Keys @(New-Smoke72Key 'Down')
+        $bad = Invoke-Smoke72ColumnKeys -Spec $spec -WinW $w -Keys @(New-Smoke72Key 'Down') -CursorThrows
+        if ($bad.Result -ne '<FALLBACK>') { throw ("ancho {0}: con el cursor roto el menu devolvio '{1}'" -f $w, $bad.Result) }
+        # Un redibujo completo puede pasar por dos Clear-Host (banner completo y,
+        # si no entra, el compacto de #99): se pide que haya mas, no cuantos.
+        if ($bad.Clears -le $ok.Clears) { throw ("ancho {0}: con el cursor roto hubo {1} Clear-Host, con cursor {2}: no hubo redibujo completo" -f $w, $bad.Clears, $ok.Clears) }
+        [string] $hi = Get-Smoke72HiKey -Lines $bad.Snap
+        if ($hi -ne '2') { throw ("ancho {0}: con el cursor roto la flecha abajo dejo resaltada [{1}]; esperado [2]" -f $w, $hi) }
+        [string] $sOk  = @($ok.Snap  | ForEach-Object { $_.TrimEnd() }) -join "`n"
+        [string] $sBad = @($bad.Snap | ForEach-Object { $_.TrimEnd() }) -join "`n"
+        if ($sOk -cne $sBad) { throw ("ancho {0}: la pantalla del redibujo completo difiere de la del surgical:`n{1}`n---`n{2}" -f $w, $sOk, $sBad) }
+    }
 }
 
 Test-SmokeFunction 'ConsoleMenu' '#72 paso 4 handler: sin PRE el aviso va en la fila PRE del banner y no hay linea suelta' {
@@ -4721,7 +4832,7 @@ function Get-Smoke72MenuKeyLiteralHits {
     return [PSCustomObject]@{ Hits = [string[]] $hits.ToArray(); Scanned = [string[]] $scanned.ToArray() }
 }
 
-Test-SmokeFunction 'Router' '#72 guard: ninguna funcion de core\ compara la eleccion del menu principal contra una tecla literal (AST)' {
+Test-SmokeFunction 'Router' '#72 guard: ninguna funcion del producto (core\, modules\, raiz) compara la eleccion del menu principal contra una tecla literal (AST)' {
     [string[]] $keys = @(@((Get-MainMenuSpec).Entradas) | Where-Object { $_.Tipo -eq 'Opcion' } | ForEach-Object { [string] $_.Tecla })
     if (@($keys | Where-Object { $_ -in @('X', 'U', 'L') }).Count -ne 3) { throw ('la tabla perdio X/U/L: {0}' -f ($keys -join ',')) }
     # Anti-vacuidad 1: el detector caza la forma vieja (if y switch) en un AST de muestra.
@@ -4730,17 +4841,32 @@ Test-SmokeFunction 'Router' '#72 guard: ninguna funcion de core\ compara la elec
         "function Show-Muestra { `$r = Get-MainMenuRows; `$choice = Read-Host; if (`$choice -eq 'L') { }; switch (`$choice) { 'X' { } } }", [ref] $tk, [ref] $pe)
     [int] $nMuestra = @((Get-Smoke72MenuKeyLiteralHits -Ast $muestra -Keys $keys -Source 'muestra').Hits).Count
     if ($nMuestra -ne 2) { throw ("el detector no caza la intercepcion hardcodeada en la muestra ({0} de 2)" -f $nMuestra) }
-    # El barrido: toda la carpeta core\, no un archivo (si el codigo se muda, sigue guardando).
+    # El barrido: el mismo que el guard de Read-PctkMenuChoice, preguntandole a las
+    # carpetas y no a una lista de archivos: core\, modules\ (recursivo) y los .ps1
+    # de la raiz. Hasta el cierre de #72 barria solo core\: una intercepcion por
+    # tecla literal en un modulo pasaba verde.
+    $sources = [ordered]@{
+        'core'    = @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'core') -Filter '*.ps1' -File)
+        'modules' = @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'modules') -Filter '*.ps1' -File -Recurse)
+        'raiz'    = @(Get-ChildItem -LiteralPath $repoRoot -Filter '*.ps1' -File)
+    }
     [System.Collections.Generic.List[string]] $hits = [System.Collections.Generic.List[string]]::new()
     [System.Collections.Generic.List[string]] $scanned = [System.Collections.Generic.List[string]]::new()
-    foreach ($f in @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'core') -Filter '*.ps1' -File)) {
-        $tk = $null; $pe = $null
-        $ast = [System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref] $tk, [ref] $pe)
-        $r = Get-Smoke72MenuKeyLiteralHits -Ast $ast -Keys $keys -Source $f.Name
-        foreach ($h in @($r.Hits)) { [void] $hits.Add($h) }
-        foreach ($s in @($r.Scanned)) { [void] $scanned.Add($s) }
+    foreach ($src in $sources.Keys) {
+        # Anti-vacuidad 2: cada carpeta del barrido aporta archivos con funciones (si
+        # una se muda o el filtro deja de ver algo, el guard no queda verde por vacio).
+        [int] $fnCount = 0
+        foreach ($f in @($sources[$src])) {
+            $tk = $null; $pe = $null
+            $ast = [System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref] $tk, [ref] $pe)
+            $fnCount += @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)).Count
+            $r = Get-Smoke72MenuKeyLiteralHits -Ast $ast -Keys $keys -Source ($f.FullName.Substring($repoRoot.Length).TrimStart('\'))
+            foreach ($h in @($r.Hits)) { [void] $hits.Add($h) }
+            foreach ($s in @($r.Scanned)) { [void] $scanned.Add($s) }
+        }
+        if (@($sources[$src]).Count -eq 0 -or $fnCount -eq 0) { throw ('el barrido de {0} no vio archivos con funciones ({1} archivos, {2} funciones): el guard quedaria verde por vacuidad' -f $src, @($sources[$src]).Count, $fnCount) }
     }
-    # Anti-vacuidad 2: el loop del menu principal tiene que estar entre lo barrido.
+    # Anti-vacuidad 3: el loop del menu principal tiene que estar entre lo barrido.
     if (-not $scanned.Contains('Show-MainMenu')) { throw ('el barrido no vio Show-MainMenu (vio: {0}): el guard quedaria verde por vacuidad' -f ($scanned -join ', ')) }
     if ($hits.Count -gt 0) {
         throw ('intercepcion por tecla literal fuera de la tabla ({0}); la decide Salida en Get-MainMenuSpec -> {1}' -f $hits.Count, ($hits -join ' | '))
