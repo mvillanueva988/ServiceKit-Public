@@ -3366,14 +3366,17 @@ Test-SmokeFunction 'ConsoleMenu' 'Invoke-ToolsMenuInteractive presente (handler 
 # (sin separadores) / Paged (ventana deslizante) / TooSmall (opcion c: avisar
 # y caer al render plano). Estas dos funciones son PURAS a proposito -- no
 # dependen de [Console], asi que se prueban sin abrir una consola real. El
-# NOTA DE HONESTIDAD para quien lea esto despues: el loop de ReadKey de
-# Read-PctkMenuChoice/Read-PctkMultiChoice NO se puede ejercitar end-to-end
-# en smoke -- [Console]::ReadKey tira bajo input redirigido (por eso existe
-# el gate Test-PctkInteractiveConsole) y [Console]::WindowHeight no se puede
-# mockear. Por eso esta bateria prueba la MISMA funcion que el loop real
-# llama (no una copia), y el test de "wiring" mas abajo confirma que el loop
-# de verdad la invoca. La verificacion visual con Mateo mirando (ver el
-# contrato D7) es la que cubre el tramo que smoke no puede.
+# Cuando se escribio (#46), el loop de ReadKey de Read-PctkMenuChoice y
+# Read-PctkMultiChoice no se podia ejercitar end-to-end en smoke:
+# [Console]::ReadKey tira bajo input redirigido y [Console]::WindowHeight no
+# se puede mockear. Ya no es asi: desde #72 (Read-PctkMenuChoice) y #143
+# (Read-PctkMultiChoice) los dos leen teclado, alto y cursor por seams
+# (Test-PctkConsoleKeyAvailable, Read-PctkConsoleKey, Get-PctkConsoleWindowHeight,
+# Get-PctkConsoleCursorTop, Set-PctkConsoleCursor) y mas abajo hay tests que
+# corren el lector REAL con una cola de teclas. Esta bateria sigue probando
+# la funcion pura de layout que el loop llama. Lo que ningun smoke cubre es
+# la consola de verdad (colores, parpadeo, rueda): eso queda para la pasada
+# visual del gate.
 Test-SmokeFunction 'ConsoleMenu' '#46 Get-PctkMenuLayout: Full cuando entra todo' {
     $l = Get-PctkMenuLayout -TotalRows 23 -CompactRows 19 -HeaderLines 8 -WindowHeight 44
     if ($l.Mode -ne 'Full') { throw "esperado Full; got $($l.Mode) (budget=$($l.Budget))" }
