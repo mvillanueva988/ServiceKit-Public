@@ -406,13 +406,25 @@ function Invoke-ServiceClose {
             [string] $ansPend = (Read-Host '  Subir ESE en vez de armar otro? [S/n]').Trim().ToUpperInvariant()
 
             if ($ansPend -ne 'N') {
-                $null = Invoke-CrmUploadOffer -ZipPath ([string]$pendiente.ZipPath)
+                $subidaPend = Invoke-CrmUploadOffer -ZipPath ([string]$pendiente.ZipPath)
+
+                # #142: el CRM lo rechazo por roto (422). Ese ZIP ya no sirve, asi
+                # que en vez de terminar aca se sigue a armar el paquete nuevo de
+                # hoy -- que es lo que el operador habria tenido que hacer a mano.
+                [string] $motivoPend = ''
+                if ($null -ne $subidaPend -and $null -ne $subidaPend.PSObject.Properties['Motivo']) {
+                    $motivoPend = [string]$subidaPend.Motivo
+                }
+                if ($motivoPend -ne 'rechazado') {
+                    Write-Host ''
+                    Write-PctkHint '  Podes dejar la PC del cliente limpia ahora.'
+                    [string] $ansU = (Read-Host '  Dejar PCTk instalado en esta PC? [S/n]').Trim().ToUpperInvariant()
+                    if ($ansU -ne 'N') { return $false }
+                    return (Invoke-UninstallToolkit)
+                }
 
                 Write-Host ''
-                Write-PctkHint '  Podes dejar la PC del cliente limpia ahora.'
-                [string] $ansU = (Read-Host '  Dejar PCTk instalado en esta PC? [S/n]').Trim().ToUpperInvariant()
-                if ($ansU -ne 'N') { return $false }
-                return (Invoke-UninstallToolkit)
+                Write-PctkHint '  Armo el paquete nuevo de hoy.'
             }
         }
     }

@@ -568,6 +568,21 @@ function Invoke-CrmUploadOffer {
             }
 
             Write-ActionAudit -Action 'Crm.Upload' -Status 'Success' -Summary ([string]$r.Key)
+        } elseif ([int]$r.StatusCode -eq 422) {
+            # #142: el CRM revisa el ZIP y lo RECHAZO por roto o incompleto.
+            # Reintentar no lo arregla, asi que deja de ofrecerse como pendiente.
+            # Solo el 422: un 5xx, la red caida o el login de Access se reintentan.
+            $salida.Motivo = 'rechazado'
+            if (Get-Command -Name 'Set-BundleRejectedMarker' -CommandType Function -ErrorAction SilentlyContinue) {
+                $null = Set-BundleRejectedMarker -ZipPath $ZipPath -OutputRootOverride $OutputRootOverride
+            }
+            Write-PctkWarn '  [!] El CRM no acepto el paquete: llego roto o incompleto.'
+            if (-not [string]::IsNullOrWhiteSpace([string]$r.Message)) {
+                Write-PctkHint ('  Lo que dijo el CRM: {0}' -f $r.Message)
+            }
+            Write-PctkHint '  Ese archivo no sirve para subir: hay que armar uno nuevo. No te lo vuelvo a ofrecer.'
+            Write-PctkHint '  (Queda en el Escritorio de esta PC, por si hace falta mirarlo.)'
+            Write-ActionAudit -Action 'Crm.Upload' -Status 'Failed' -Summary ('Rechazado 422: {0}' -f [string]$r.Message)
         } else {
             $salida.Motivo = 'fallo'
             Write-PctkWarn ('  [!] {0}' -f $r.Message)
