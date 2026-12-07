@@ -7381,7 +7381,9 @@ Test-SmokeFunction 'ClientReport' 'Datos del tecnico salen de data\tecnico.json 
     if ([string]::IsNullOrWhiteSpace([string]$tec.nombre)) { throw 'tecnico.json sin nombre' }
     # El modulo NO debe tener el nombre ni el telefono escritos a mano
     [string] $src = Get-Content -LiteralPath (Join-Path (Split-Path $PSScriptRoot -Parent) 'modules\ClientReport.ps1') -Raw -Encoding UTF8
-    if ($src -match "'Mateo Villanueva'" -or $src -match "'387-515-0999'") {
+    # Los literales salen del propio tecnico.json: si el numero cambia, el guard
+    # sigue mirando el valor vigente y no uno que ya nadie usa.
+    if ($src -match [regex]::Escape("'" + $tec.nombre + "'") -or $src -match [regex]::Escape("'" + $tec.telefono + "'")) {
         throw 'ClientReport.ps1 volvio a tener los datos del tecnico hardcodeados'
     }
 }
