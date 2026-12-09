@@ -346,7 +346,8 @@ foreach ($tool in $toolsToProcess) {
         continue
     }
 
-    # Verificar SHA-256 si el manifest lo define
+    # Verificar SHA-256 si el manifest lo define; si no, la firma si trae `signer`
+    $signatureVerified = $false
     if (-not [string]::IsNullOrWhiteSpace($tool.sha256)) {
         [string] $expected = $tool.sha256.Trim().ToUpperInvariant()
         [string] $actual = (Get-FileHash -Path $destFile -Algorithm SHA256).Hash.ToUpperInvariant()
@@ -357,6 +358,42 @@ foreach ($tool in $toolsToProcess) {
             continue
         }
         Write-Host ("  [v] {0}: hash OK" -f $tool.name) -ForegroundColor Green
+    }
+    elseif ($tool.PSObject.Properties['signer'] -and -not [string]::IsNullOrWhiteSpace($tool.signer)) {
+        # Sin hash fijo (la URL sirve siempre la ultima version): se verifica la firma
+        # Authenticode. Se compara el CN (SimpleName) del certificado firmante, no el
+        # Subject entero: L/S pueden cambiar en una renovacion, el CN es la identidad.
+        $sig = Get-AuthenticodeSignature -LiteralPath $destFile
+        [string] $sigStatus = [string] $sig.Status
+        [string] $sigCn = ''
+        if ($null -ne $sig.SignerCertificate) {
+            try {
+                $sigCn = [string] $sig.SignerCertificate.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)
+            } catch { $sigCn = '' }
+        }
+        if ($sigStatus -ne 'Valid' -or $sigCn -ne [string] $tool.signer) {
+            Write-Host ("  [!] {0}: firma no valida. Status: {1} ({2})  Firmante obtenido: '{3}'  Esperado: '{4}'" -f `
+                $tool.name, $sigStatus, $sig.StatusMessage, $sigCn, $tool.signer) -ForegroundColor Red
+            Remove-Item $destFile -Force
+            $failed++
+            continue
+        }
+        $signatureVerified = $true
+        Write-Host ("  [v] {0}: firma OK ({1})" -f $tool.name, $sigCn) -ForegroundColor Green
+
+        # La FileVersion bajada queda en consola; si es mas nueva que la validada, aviso (no bloquea).
+        [string] $fileVer = ''
+        try { $fileVer = [string] (Get-Item -LiteralPath $destFile).VersionInfo.FileVersion } catch { $fileVer = '' }
+        Write-Host ("      version bajada: {0}" -f $(if ($fileVer) { $fileVer } else { '(sin FileVersion)' })) -ForegroundColor DarkGray
+        if ($tool.PSObject.Properties['validatedVersion'] -and -not [string]::IsNullOrWhiteSpace($tool.validatedVersion)) {
+            try {
+                $mDown = [regex]::Match($fileVer, '^\s*\d+(\.\d+){1,3}')
+                if ($mDown.Success -and ([version] $mDown.Value.Trim()) -gt ([version] ([string] $tool.validatedVersion))) {
+                    Write-Host ("  [~] {0}: los perfiles de {0} no se validaron contra la version {1} (ultima validada: {2})" -f `
+                        $tool.name, $fileVer, $tool.validatedVersion) -ForegroundColor Yellow
+                }
+            } catch { }
+        }
     }
     elseif ($RequireHash) {
         Write-Host ("  [!] {0}: hash requerido pero no definido en manifest.json" -f $tool.name) -ForegroundColor Red
@@ -418,7 +455,7 @@ foreach ($tool in $toolsToProcess) {
             }
         }
 
-        Write-Host ("  [v] {0}: descargado" -f $tool.name) -ForegroundColor $(if ($tool.sha256) { 'Green' } else { 'Yellow' })
+        Write-Host ("  [v] {0}: descargado" -f $tool.name) -ForegroundColor $(if ($tool.sha256 -or $signatureVerified) { 'Green' } else { 'Yellow' })
     }
 
     $ok++
