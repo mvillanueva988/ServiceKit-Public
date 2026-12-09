@@ -16,25 +16,74 @@ function Get-InstalledWin32Apps {
         [switch] $IncludeSystemComponents
     )
 
-    [string[]] $regPaths = @(if ([Environment]::Is64BitOperatingSystem) {
+    # Cada raiz = hive + subclave Uninstall.
+    [object[]] $regRoots = @(if ([Environment]::Is64BitOperatingSystem) {
         @(
-            'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
-            'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*',
-            'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*'
+            ,@('LocalMachine', 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall')
+            ,@('LocalMachine', 'SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall')
+            ,@('CurrentUser',  'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall')
         )
     } else {
         # En x86 puro WOW6432Node no existe como clave separada — evitar duplicados
         @(
-            'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
-            'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*'
+            ,@('LocalMachine', 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall')
+            ,@('CurrentUser',  'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall')
         )
     })
+    [string[]] $valueNames = @('DisplayName', 'SystemComponent', 'ParentKeyName', 'DisplayVersion',
+                               'Publisher', 'UninstallString', 'QuietUninstallString', 'EstimatedSize')
 
     $list = [System.Collections.Generic.List[PSCustomObject]]::new()
     $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
 
-    foreach ($path in $regPaths) {
-        foreach ($item in @(Get-ItemProperty -Path $path -ErrorAction SilentlyContinue)) {
+    # #52: cada subclave se lee por .NET (RegistryKey.GetValue), NO con un
+    # Get-ItemProperty comodin. Un REG_DWORD con mas de 4 bytes (lo deja algun
+    # instalador) hace que el provider de registro de PS 5.1 tire InvalidCastException
+    # TERMINANTE, por encima de -ErrorAction SilentlyContinue: cortaba la rama entera y
+    # el error que quedaba en el job tumbaba el handler. .NET devuelve ese valor como
+    # Int64/byte[] sin tirar, asi que la app no se pierde. Todo inline: este cuerpo se
+    # embebe en el job (Start-Win32AppsJob) y un helper propio no viajaria (#24).
+    foreach ($rr in $regRoots) {
+        $baseKey = $null
+        $rootKey = $null
+        try {
+            $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey(
+                [Microsoft.Win32.RegistryHive] $rr[0], [Microsoft.Win32.RegistryView]::Default)
+            $rootKey = $baseKey.OpenSubKey($rr[1])
+        } catch { $rootKey = $null }
+        if ($null -eq $rootKey) {
+            if ($null -ne $baseKey) { $baseKey.Close() }
+            continue   # la rama no existe (o no se puede abrir): igual que el provider, sin items
+        }
+
+        [string[]] $subNames = @()
+        try { $subNames = @($rootKey.GetSubKeyNames()) } catch { $subNames = @() }
+
+        foreach ($subName in $subNames) {
+            # Clave ilegible (ACL): se saltea, como hacia el provider con SilentlyContinue.
+            $subKey = $null
+            try { $subKey = $rootKey.OpenSubKey($subName) } catch { $subKey = $null }
+            if ($null -eq $subKey) { continue }
+
+            $props = [ordered]@{}
+            try {
+                foreach ($vn in $valueNames) {
+                    $v = $null
+                    try { $v = $subKey.GetValue($vn) } catch { $v = $null }
+                    if ($null -eq $v) { continue }   # ausente: igual que antes, la propiedad no existe
+                    # Espejo del provider de PS: un DWORD/QWORD negativo llega sin signo
+                    # (0xFFFFFFFF = 4294967295, no -1). Asi EstimatedSize da lo mismo que antes.
+                    if ($v -is [int] -and $v -lt 0) {
+                        $v = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int] $v), 0)
+                    } elseif ($v -is [long] -and $v -lt 0) {
+                        $v = [BitConverter]::ToUInt64([BitConverter]::GetBytes([long] $v), 0)
+                    }
+                    $props[$vn] = $v
+                }
+            } finally { $subKey.Close() }
+            $item = [PSCustomObject] $props
+
+
             # Acceso seguro a propiedades opcionales del registro (StrictMode-safe)
             $pDN  = $item.PSObject.Properties['DisplayName']
             $pSC  = $item.PSObject.Properties['SystemComponent']
@@ -77,6 +126,8 @@ function Get-InstalledWin32Apps {
                 IsSystemComponent    = $isSysComp
             })
         }
+        $rootKey.Close()
+        $baseKey.Close()
     }
 
     [PSCustomObject[]] $sorted = @($list | Sort-Object Name)
