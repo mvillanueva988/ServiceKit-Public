@@ -881,6 +881,322 @@ function Get-SystemEventSummary {
     }
 }
 
+# ─── #154 (+ #132): lector de Windows y aptitud para Win11 (T-N1) ─────────────
+# DEBE vivir en Telemetry.ps1: el snapshot corre en un job que dot-sourcea SOLO
+# este archivo (Start-TelemetryJob), y tests/job-closure.ps1 marca como faltante
+# cualquier funcion de otro archivo que el job alcance. La EVALUACION (veredicto,
+# alertas, tabla de fechas, texto al cliente) vive en modules\Win11Readiness.ps1
+# y corre en la sesion, sobre lo que esto junta. Get-PctkFirmwareType (core\) no
+# existe en el job: el perfil se lo pasa por -FirmwareType y el job lee la misma
+# variable de entorno.
+# Solo lectura. Regla dura: lo que pide admin y no lo hay da 'sin acceso', NUNCA
+# $false ni 'no' (un 'no' inventado vende un servicio que no hace falta).
+
+function Test-WindowsReadinessElevated {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param()
+    try {
+        $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+        return ([Security.Principal.WindowsPrincipal]::new($id)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    } catch { return $false }
+}
+
+function ConvertTo-WindowsReadinessErrorState {
+    <#
+        'sin acceso' si la excepcion (o una interna) es de permisos; 'no determinado'
+        si es cualquier otra cosa. Win32_Tpm sin admin tira CimException con
+        NativeErrorCode AccessDenied (HRESULT 0x80041003, medido 09-12);
+        Confirm-SecureBootUEFI tira UnauthorizedAccessException.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([AllowNull()] [object] $Exception)
+    [object] $e = $Exception
+    [int] $depth = 0
+    while ($null -ne $e -and $depth -lt 8) {
+        $depth++
+        if ($e -is [System.UnauthorizedAccessException]) { return 'sin acceso' }
+        [int] $hr = 0
+        try { $hr = [int] $e.HResult } catch { $hr = 0 }
+        # -2147024891 = 0x80070005 (E_ACCESSDENIED); -2147217405 = 0x80041003 (WBEM_E_ACCESS_DENIED)
+        if ($hr -eq -2147024891 -or $hr -eq -2147217405) { return 'sin acceso' }
+        if ($null -ne $e.PSObject.Properties['NativeErrorCode'] -and [string] $e.NativeErrorCode -eq 'AccessDenied') { return 'sin acceso' }
+        [string] $msg = ''
+        try { $msg = [string] $e.Message } catch { $msg = '' }
+        if ($msg -match '0x80041003|0x80070005|Access is denied|Acceso denegado') { return 'sin acceso' }
+        [object] $inner = $null
+        if ($null -ne $e.PSObject.Properties['InnerException']) { $inner = $e.InnerException }
+        $e = $inner
+    }
+    return 'no determinado'
+}
+
+function Test-PctkRyzenWin11 {
+    # #132: el chequeo de CPPC / preferred cores aplica solo a AMD Ryzen con Win11.
+    # Un solo predicado para el lector (decide si paga la consulta) y la evaluacion.
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param([AllowNull()] [string] $CpuName, [int] $Build)
+    return ($Build -ge 22000 -and ([string] $CpuName) -match '\bRyzen\b')
+}
+
+function Get-WindowsReadinessAmdPackage {
+    <#
+        #132: version del paquete de aprovisionamiento AMD.Power.Processor.Settings
+        (lo instala el chipset driver de AMD; sin el vuelve el bug de preferred cores
+        de Win11). Fuente: Get-ProvisioningPackage -AllInstalledPackages, cmdlet
+        BINARIO del modulo Provisioning ("supported on Windows 11 client operating
+        system only"; learn.microsoft.com/powershell/module/provisioning/get-provisioningpackage).
+        La doc no dice la forma de la salida: PackageName/Version medidos 09-12 en la
+        notebook de Mateo, que ademas mostro que anda SIN admin y tarda ~3,2 s. Por
+        eso se llama solo con Ryzen + Win11.
+        Devuelve '<version>' | 'no está' | 'sin acceso' | 'no verificable'.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param()
+    if ($null -eq (Get-Command -Name 'Get-ProvisioningPackage' -ErrorAction SilentlyContinue)) { return 'no verificable' }
+    [object[]] $pkgs = @()
+    try { $pkgs = @(Get-ProvisioningPackage -AllInstalledPackages -ErrorAction Stop) }
+    catch {
+        if ((ConvertTo-WindowsReadinessErrorState -Exception $_.Exception) -eq 'sin acceso') { return 'sin acceso' }
+        return 'no verificable'
+    }
+    foreach ($p in $pkgs) {
+        if ($null -eq $p -or $null -eq $p.PSObject.Properties['PackageName']) { continue }
+        if ([string] $p.PackageName -ne 'AMD.Power.Processor.Settings') { continue }
+        [string] $ver = ''
+        if ($null -ne $p.PSObject.Properties['Version'] -and $null -ne $p.Version) { $ver = ([string] $p.Version).Trim() }
+        if ([string]::IsNullOrWhiteSpace($ver)) { return 'no verificable' }
+        return $ver
+    }
+    return 'no está'
+}
+
+function Get-WindowsReadinessPxHlpaVersion {
+    <#
+        PxHlpa64.sys <= 3.1.16 + VBS activo = Windows no arranca (release health 24H2,
+        "Windows might not start on devices with old versions of the PxHlpa64.sys
+        driver"; INFORME #150 § 3). Version por FileMajor/Minor/Build/PrivatePart:
+        el string FileVersion puede no coincidir con las partes.
+        Devuelve 'M.m.b.p' | 'no está' | 'sin acceso' | 'no determinado'.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param()
+    [string] $root = [string] $env:SystemRoot
+    if ([string]::IsNullOrWhiteSpace($root)) { $root = 'C:\Windows' }
+    [string] $sysPath = Join-Path $root 'System32\drivers\PxHlpa64.sys'
+    $item = $null
+    try { $item = Get-Item -LiteralPath $sysPath -ErrorAction Stop }
+    catch {
+        if ($_.Exception -is [System.Management.Automation.ItemNotFoundException]) { return 'no está' }
+        return (ConvertTo-WindowsReadinessErrorState -Exception $_.Exception)
+    }
+    if ($null -eq $item -or $null -eq $item.PSObject.Properties['VersionInfo'] -or $null -eq $item.VersionInfo) { return 'no determinado' }
+    $vi = $item.VersionInfo
+    try {
+        [int] $maj = [int] $vi.FileMajorPart
+        [int] $min = [int] $vi.FileMinorPart
+        [int] $bld = [int] $vi.FileBuildPart
+        [int] $prv = [int] $vi.FilePrivatePart
+        if (($maj + $min + $bld + $prv) -gt 0) { return ('{0}.{1}.{2}.{3}' -f $maj, $min, $bld, $prv) }
+    } catch { }
+    [string] $fv = ''
+    if ($null -ne $vi.PSObject.Properties['FileVersion'] -and $null -ne $vi.FileVersion) { $fv = [string] $vi.FileVersion }
+    if ($fv -match '^\s*(\d+)[.,]\s*(\d+)[.,]\s*(\d+)(?:[.,]\s*(\d+))?') {
+        [string] $p4 = '0'
+        if ($Matches.ContainsKey(4) -and -not [string]::IsNullOrEmpty([string] $Matches[4])) { $p4 = [string] $Matches[4] }
+        return ('{0}.{1}.{2}.{3}' -f $Matches[1], $Matches[2], $Matches[3], $p4)
+    }
+    return 'no determinado'
+}
+
+function Get-WindowsReadinessSystemDiskGb {
+    <#
+        Tamaño (GB binarios, como el resto del snapshot) del disco del sistema; 0 = no
+        se pudo leer. Primero el volumen del sistema (Win32_LogicalDisk, ~15 ms): si
+        ya pasa 64 GB, el disco tambien. Solo si el volumen es chico se pregunta el
+        disco entero (Get-Partition | Get-Disk, ~1,1 s en frio), que es lo que pide
+        Microsoft.
+    #>
+    [CmdletBinding()]
+    [OutputType([double])]
+    param()
+    [string] $drive = [string] $env:SystemDrive
+    if ([string]::IsNullOrWhiteSpace($drive)) { $drive = 'C:' }
+    [double] $volGb = 0
+    try {
+        $ld = Get-CimInstance -ClassName Win32_LogicalDisk -Filter ("DeviceID='{0}'" -f $drive) -OperationTimeoutSec 2 -ErrorAction Stop | Select-Object -First 1
+        if ($null -ne $ld -and $null -ne $ld.PSObject.Properties['Size'] -and $null -ne $ld.Size) { $volGb = [math]::Round([double] $ld.Size / 1GB, 2) }
+    } catch { return [double] 0 }
+    if ($volGb -le 0 -or $volGb -ge 64) { return $volGb }
+    try {
+        $disk = Get-Partition -DriveLetter $drive.Substring(0, 1) -ErrorAction Stop | Get-Disk -ErrorAction Stop | Select-Object -First 1
+        if ($null -ne $disk -and $null -ne $disk.PSObject.Properties['Size'] -and [double] $disk.Size -gt 0) { return [math]::Round([double] $disk.Size / 1GB, 2) }
+    } catch { }
+    return $volGb
+}
+
+function Get-WindowsReadinessFacts {
+    <#
+    .SYNOPSIS
+        #154 (+ #132): los DATOS crudos para decidir si el equipo pasa a Win11, si
+        esta con parches y si le aplica ESU. Nunca tira: cada fuente en su try.
+    .DESCRIPTION
+        Estados de texto (viajan al snapshot y al CRM): 'si' | 'no' | 'sin acceso' |
+        'no determinado'. Sin admin el TPM NO se consulta (Win32_Tpm tarda ~5 s en
+        negar el acceso, medido 09-12) y queda 'sin acceso'; Secure Boot sale del
+        registro (sin admin) y con admin se confirma con Confirm-SecureBootUEFI.
+        -FirmwareType / -CpuName / -RamGb: lo que el llamador ya tiene (perfil o
+        snapshot). Sin ellos se lee aca. RamGb = RAM INSTALADA (suma de modulos),
+        no TotalPhysicalMemory: 4 GB instalados se ven como ~3,8 usables.
+    #>
+    [CmdletBinding()]
+    param(
+        [AllowEmptyString()] [string] $FirmwareType = '',
+        [AllowEmptyString()] [string] $CpuName = '',
+        [double] $RamGb = 0
+    )
+
+    [bool] $elevated = $false
+    try { $elevated = [bool] (Test-WindowsReadinessElevated) } catch { $elevated = $false }
+
+    # SO. En Win11 ProductName dice "Windows 10": la version sale del build.
+    [string] $productName = ''; [string] $editionId = ''; [string] $displayVersion = ''
+    [int] $build = 0; [int] $ubr = 0
+    try {
+        $osReg = Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction Stop
+        if ($null -ne $osReg) {
+            if ($null -ne $osReg.PSObject.Properties['ProductName'])  { $productName = ([string] $osReg.ProductName).Trim() }
+            if ($null -ne $osReg.PSObject.Properties['EditionID'])    { $editionId = ([string] $osReg.EditionID).Trim() }
+            if ($null -ne $osReg.PSObject.Properties['DisplayVersion']) { $displayVersion = ([string] $osReg.DisplayVersion).Trim() }
+            elseif ($null -ne $osReg.PSObject.Properties['ReleaseId']) { $displayVersion = ([string] $osReg.ReleaseId).Trim() }
+            if ($null -ne $osReg.PSObject.Properties['CurrentBuild']) { [void] [int]::TryParse([string] $osReg.CurrentBuild, [ref] $build) }
+            if ($null -ne $osReg.PSObject.Properties['UBR'] -and $null -ne $osReg.UBR) { [void] [int]::TryParse([string] $osReg.UBR, [ref] $ubr) }
+        }
+    } catch { }
+    [string] $winVersion = ''
+    if ($build -ge 22000) { $winVersion = 'Windows 11' } elseif ($build -ge 10240) { $winVersion = 'Windows 10' }
+
+    # Firmware: el perfil pasa Get-PctkFirmwareType; el job (sin core\) lee la misma
+    # variable de entorno que esa funcion.
+    [string] $fw = ''
+    if ($PSBoundParameters.ContainsKey('FirmwareType')) { $fw = [string] $FirmwareType }
+    else {
+        [string] $envFw = [string] [Environment]::GetEnvironmentVariable('firmware_type')
+        if ($envFw -match '^(?i)UEFI$') { $fw = 'UEFI' } elseif ($envFw -match '^(?i)Legacy$') { $fw = 'Legacy' }
+    }
+
+    # Secure Boot: registro (sin admin); Confirm-SecureBootUEFI solo como
+    # confirmacion con admin (sin admin tira UnauthorizedAccess; en Legacy no aplica).
+    [string] $sb = 'no determinado'; [string] $sbSource = ''
+    try {
+        $sbReg = Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\SecureBoot\State' -ErrorAction Stop
+        if ($null -ne $sbReg -and $null -ne $sbReg.PSObject.Properties['UEFISecureBootEnabled'] -and $null -ne $sbReg.UEFISecureBootEnabled) {
+            $sb = 'no'
+            if ([int] $sbReg.UEFISecureBootEnabled -eq 1) { $sb = 'si' }
+            $sbSource = 'registro'
+        }
+    } catch {
+        if ($_.Exception -is [System.Management.Automation.ItemNotFoundException] -and $fw -eq 'Legacy') { $sb = 'no'; $sbSource = 'registro' }
+        else { $sb = ConvertTo-WindowsReadinessErrorState -Exception $_.Exception }
+    }
+    if ($elevated -and $fw -ne 'Legacy') {
+        try {
+            [object] $conf = Confirm-SecureBootUEFI -ErrorAction Stop
+            if ($conf -is [bool]) {
+                $sb = 'no'
+                if ($conf) { $sb = 'si' }
+                $sbSource = 'Confirm-SecureBootUEFI'
+            }
+        } catch { }
+    }
+
+    # TPM (Win32_Tpm pide admin).
+    [string] $tpmPresent = 'no determinado'; [string] $tpmEnabled = 'no determinado'
+    [string] $tpmActivated = 'no determinado'; [string] $tpmSpec = ''
+    if (-not $elevated) {
+        # Regla dura (#154): sin admin = 'sin acceso', NUNCA $false.
+        $tpmPresent = 'sin acceso'; $tpmEnabled = 'sin acceso'; $tpmActivated = 'sin acceso'; $tpmSpec = 'sin acceso'
+    }
+    else {
+        try {
+            $tpm = Get-CimInstance -Namespace 'root\cimv2\Security\MicrosoftTpm' -ClassName Win32_Tpm -OperationTimeoutSec 5 -ErrorAction Stop | Select-Object -First 1
+            if ($null -eq $tpm) {
+                # Sin instancia: no hay TPM o esta apagado en el firmware (fTPM/PTT off).
+                $tpmPresent = 'no'; $tpmEnabled = 'no'; $tpmActivated = 'no'
+            }
+            else {
+                $tpmPresent = 'si'
+                foreach ($pair in @(@('IsEnabled_InitialValue', 'E'), @('IsActivated_InitialValue', 'A'))) {
+                    [string] $st = 'no determinado'
+                    if ($null -ne $tpm.PSObject.Properties[$pair[0]] -and $null -ne $tpm.($pair[0])) {
+                        $st = 'no'
+                        if ([bool] $tpm.($pair[0])) { $st = 'si' }
+                    }
+                    if ($pair[1] -eq 'E') { $tpmEnabled = $st } else { $tpmActivated = $st }
+                }
+                if ($null -ne $tpm.PSObject.Properties['SpecVersion'] -and $null -ne $tpm.SpecVersion) { $tpmSpec = ([string] $tpm.SpecVersion).Trim() }
+            }
+        } catch {
+            [string] $tst = ConvertTo-WindowsReadinessErrorState -Exception $_.Exception
+            $tpmPresent = $tst; $tpmEnabled = $tst; $tpmActivated = $tst; $tpmSpec = $tst
+        }
+    }
+
+    # RAM instalada y CPU (del llamador si las tiene).
+    [double] $ram = $RamGb
+    if ($ram -le 0) {
+        try {
+            foreach ($m in @(Get-CimInstance -ClassName Win32_PhysicalMemory -OperationTimeoutSec 2 -ErrorAction Stop)) {
+                if ($null -ne $m -and $null -ne $m.PSObject.Properties['Capacity'] -and $null -ne $m.Capacity) { $ram += [double] $m.Capacity / 1GB }
+            }
+        } catch { $ram = 0 }
+    }
+    $ram = [math]::Round($ram, 2)
+    [string] $cpu = ([string] $CpuName).Trim()
+    if ([string]::IsNullOrWhiteSpace($cpu) -or $cpu -eq 'Unknown') {
+        $cpu = ''
+        try {
+            $cpuRaw = Get-CimInstance -ClassName Win32_Processor -OperationTimeoutSec 2 -ErrorAction Stop | Select-Object -First 1
+            if ($null -ne $cpuRaw -and $null -ne $cpuRaw.PSObject.Properties['Name'] -and $null -ne $cpuRaw.Name) { $cpu = ([string] $cpuRaw.Name).Trim() }
+        } catch { }
+    }
+
+    [double] $diskGb = 0
+    try { $diskGb = [double] (Get-WindowsReadinessSystemDiskGb) } catch { $diskGb = 0 }
+    [string] $px = 'no determinado'
+    try { $px = [string] (Get-WindowsReadinessPxHlpaVersion) } catch { $px = 'no determinado' }
+    [string] $amd = 'no aplica'
+    if (Test-PctkRyzenWin11 -CpuName $cpu -Build $build) {
+        try { $amd = [string] (Get-WindowsReadinessAmdPackage) } catch { $amd = 'no verificable' }
+    }
+
+    return [PSCustomObject]@{
+        ProductName         = $productName
+        EditionId           = $editionId
+        DisplayVersion      = $displayVersion
+        Build               = $build
+        Ubr                 = $ubr
+        WindowsVersion      = $winVersion
+        Elevated            = $elevated
+        FirmwareType        = $fw
+        SecureBoot          = $sb
+        SecureBootSource    = $sbSource
+        TpmPresent          = $tpmPresent
+        TpmEnabled          = $tpmEnabled
+        TpmActivated        = $tpmActivated
+        TpmSpecVersion      = $tpmSpec
+        RamGb               = $ram
+        SystemDiskGb        = $diskGb
+        CpuName             = $cpu
+        PxHlpa64            = $px
+        AmdProcessorPackage = $amd
+    }
+}
+
 # ─── Get-SystemSnapshot ───────────────────────────────────────────────────────
 function Get-SystemSnapshot {
     <#
@@ -1500,6 +1816,22 @@ function Get-SystemSnapshot {
     try { $events = Get-SystemEventSummary } catch { $events = $null }
     $qt['events'] = [int] $sw.ElapsedMilliseconds
 
+    # ── #154 (+ #132): Windows (version, aptitud Win11, parches, CPPC) ───────
+    # Solo los DATOS; el veredicto lo arma Win11Readiness.ps1 en la sesion (el
+    # reporte del cliente lo calcula al imprimir). RAM instalada = suma de slots.
+    $sw.Restart()
+    $windowsFacts = $null
+    try {
+        [double] $ramInstalledGb = 0
+        foreach ($slot in @($ramSlots)) {
+            if ($null -ne $slot -and $null -ne $slot.PSObject.Properties['CapacityGb']) { $ramInstalledGb += [double] $slot.CapacityGb }
+        }
+        [string] $cpuForWin = ''
+        if ($null -ne $cpu -and $null -ne $cpu.PSObject.Properties['Name']) { $cpuForWin = [string] $cpu.Name }
+        $windowsFacts = Get-WindowsReadinessFacts -CpuName $cpuForWin -RamGb $ramInstalledGb
+    } catch { $windowsFacts = $null }
+    $qt['windows'] = [int] $sw.ElapsedMilliseconds
+
     # ── Retorno garantizado (§3c: partial-snapshot invariant) ─────────────────
     # T-N2: shape invariante — NUNCA renombrar ni remover campos existentes.
     # Campos nuevos agregados al final.
@@ -1546,6 +1878,8 @@ function Get-SystemSnapshot {
         Energy            = $energy
         # ── #98: eventos del sistema (conteos por categoria, nunca el log crudo) ─
         Events            = $events
+        # ── #154 (+ #132): Windows / aptitud Win11 / parches (datos, sin veredicto) ─
+        Windows           = $windowsFacts
     }
 }
 

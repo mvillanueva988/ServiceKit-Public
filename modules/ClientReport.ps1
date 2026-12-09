@@ -441,6 +441,22 @@ function New-ClientReport {
 
         _CR_H '      </table>'
 
+        # ── Windows (#154): version, parches y si pasa a Win11, en llano ────────
+        # El snapshot trae solo los DATOS (bloque Windows); el veredicto se arma aca
+        # con la fecha de hoy. Snapshot anterior a #154 (sin Windows): no se dibuja.
+        # CPPC y PxHlpa64 son jerga de operador: Get-Win11ReadinessClientRows no los da.
+        [object[]] $winRows = @()
+        [object] $winObj = $PostSnapshot.PSObject.Properties['Windows']
+        if ($null -ne $winObj -and $null -ne $winObj.Value) {
+            try { $winRows = @(Get-Win11ReadinessClientRows -Verdict (Get-Win11ReadinessVerdict -Facts $winObj.Value)) } catch { $winRows = @() }
+        }
+        if ($winRows.Count -gt 0) {
+            _CR_H '      <div class="sub-title">Windows</div>'
+            _CR_H '      <table class="info-table">'
+            foreach ($wr in $winRows) { _CR_Row ([string] $wr.Label) ([string] $wr.Value) }
+            _CR_H '      </table>'
+        }
+
         # Discos
         [object] $disksObj = $PostSnapshot.PSObject.Properties['Disks']
         if ($null -ne $disksObj -and $null -ne $disksObj.Value) {
