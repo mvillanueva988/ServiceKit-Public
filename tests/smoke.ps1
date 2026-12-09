@@ -9957,6 +9957,68 @@ Test-SmokeFunction 'Bugs158' '#158a [A][19][Q]: contestar S quita una vez; Defen
     if ($r2.Audit -notcontains 'Defender.Exclusions.Undo|Info') { throw ('audit Skipped: {0}' -f ($r2.Audit -join ' / ')) }
 }
 
+# (b) DiskHealth: una prediccion de falla SMART marcaba CRIT a TODOS los discos.
+# Handler [7] (Invoke-DiagnosticDiskHealth) con 2 discos sanos y la prediccion en
+# el disco 1. La instancia WMI es el PNPDeviceID de Win32_DiskDrive + '_0' (con
+# otra capitalizacion, como en HW real) y Win32_DiskDrive.Index = PhysicalDisk.DeviceId.
+# Invoke-WithTimeout corre en el proceso: el real abre un runspace sin las sombras.
+function Invoke-Bug158DiskHealth {
+    param([string] $FailInstance)
+    Set-StrictMode -Version Latest
+    $ErrorActionPreference = 'Stop'
+    $script:B158FailInstance = $FailInstance
+    $script:B158DiskData = $null
+    function Write-ActionAudit { param($Action, $Status, $Summary, $Details) if ($Status -eq 'Success') { $script:B158DiskData = $Details } elseif ($Status -ne 'Started') { throw ('audit {0}: {1}' -f $Status, $Summary) } }
+    function Test-IsVirtualMachine { [PSCustomObject]@{ IsVirtual = $false } }
+    function Invoke-WithTimeout {
+        param([scriptblock] $ScriptBlock, [int] $TimeoutSeconds, [object] $Default = $null, [object[]] $ArgumentList = @())
+        [PSCustomObject]@{ Ok = $true; TimedOut = $false; Value = @(& $ScriptBlock @ArgumentList) }
+    }
+    function Get-PhysicalDisk {
+        [CmdletBinding()] param()
+        [PSCustomObject]@{ DeviceId = '0'; FriendlyName = 'Samsung SSD 870'; HealthStatus = 'Healthy'; MediaType = 'SSD'; Size = [uint64]500GB }
+        [PSCustomObject]@{ DeviceId = '1'; FriendlyName = 'WDC WD10EZEX';    HealthStatus = 'Healthy'; MediaType = 'HDD'; Size = [uint64]1000GB }
+    }
+    function Get-StorageReliabilityCounter {
+        [CmdletBinding()] param([Parameter(ValueFromPipeline)] $PhysicalDisk)
+        process { [PSCustomObject]@{ Temperature = 35; Wear = 3; ReadErrorsTotal = 0; WriteErrorsTotal = 0 } }
+    }
+    function Get-CimInstance {
+        [CmdletBinding()] param($Namespace, $ClassName, $Filter)
+        if ($ClassName -eq 'MSStorageDriver_FailurePredictStatus') {
+            return @(
+                [PSCustomObject]@{ InstanceName = 'SCSI\Disk&Ven_Samsung&Prod_SSD_870\4&1a2b3c&0&000000_0'; PredictFailure = $false }
+                [PSCustomObject]@{ InstanceName = $script:B158FailInstance; PredictFailure = $true }
+            )
+        }
+        if ($ClassName -eq 'Win32_DiskDrive') {
+            return @(
+                [PSCustomObject]@{ Index = [uint32]0; PNPDeviceID = 'SCSI\DISK&VEN_SAMSUNG&PROD_SSD_870\4&1A2B3C&0&000000' }
+                [PSCustomObject]@{ Index = [uint32]1; PNPDeviceID = 'SCSI\DISK&VEN_WDC&PROD_WD10EZEX\4&1A2B3C&0&010000' }
+            )
+        }
+        throw ('Get-CimInstance inesperado: {0}' -f $ClassName)
+    }
+    Invoke-DiagnosticDiskHealth -MachineProfile ([PSCustomObject]@{}) *>&1 | Out-Null
+    if ($null -eq $script:B158DiskData) { throw 'el handler no audito Success con los datos' }
+    return $script:B158DiskData
+}
+
+Test-SmokeFunction 'Bugs158' '#158b handler [7]: la prediccion de falla marca CRIT SOLO al disco que la tiene' {
+    $d = Invoke-Bug158DiskHealth -FailInstance 'SCSI\Disk&Ven_WDC&Prod_WD10EZEX\4&1a2b3c&0&010000_0'
+    [object[]] $disks = @($d.Disks)
+    if ($disks.Count -ne 2) { throw ('esperaba 2 discos, hay {0}' -f $disks.Count) }
+    [string] $a0 = $disks[0].Alert; [string] $a1 = $disks[1].Alert
+    if ($a1 -ne 'CRIT') { throw ('el disco que predice falla quedo {0}, no CRIT' -f $a1) }
+    if ($a0 -ne 'OK') { throw ('el disco sano quedo {0} por la prediccion del otro' -f $a0) }
+    if ([int] $d.AlertCount -ne 1) { throw ('AlertCount {0}, esperaba 1' -f $d.AlertCount) }
+}
+Test-SmokeFunction 'Bugs158' '#158b handler [7]: prediccion que no se puede atribuir a un disco -> CRIT a todos (nunca esconderla)' {
+    $d = Invoke-Bug158DiskHealth -FailInstance 'IDE\DiskRaroSinMatch\5&999&0&0_0'
+    [object[]] $disks = @($d.Disks)
+    foreach ($x in $disks) { if ([string] $x.Alert -ne 'CRIT') { throw ('{0} quedo {1}: una prediccion sin dueno no puede bajar a OK' -f $x.Name, $x.Alert) } }
+}
+
 # ─── #98: lector de eventos del sistema (tests en tests/eventos.ps1) ──────────
 . (Join-Path $PSScriptRoot 'eventos.ps1')
 
