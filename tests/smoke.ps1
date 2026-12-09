@@ -9909,6 +9909,54 @@ Test-SmokeFunction 'Stamp' 'MedicionFps Get-FpsBatches: lotes con dir viejo (yyy
     } finally { Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
+# ─── #158: bugs re-verificados por el mapa de codigo (2026-12-08) ─────────────
+# Cada test corre el HANDLER que dispara el bug, con lo que muta o lee el sistema
+# sombreado y Read-Host contestando desde una cola.
+
+# (a) [A][19][Q] quitaba las exclusiones de Defender sin preguntar y decia OK sin
+# mirar el resultado. Remove-WslDefenderExclusions va sombreada: cuenta llamadas.
+function Invoke-Bug158DefenderQ {
+    param([string[]] $Answers, [PSCustomObject] $RemoveResult)
+    Set-StrictMode -Version Latest
+    $ErrorActionPreference = 'Stop'
+    $script:B158Answers = [System.Collections.Generic.Queue[string]]::new()
+    foreach ($a in $Answers) { $script:B158Answers.Enqueue($a) }
+    $script:B158Removes = 0
+    $script:B158Remove  = $RemoveResult
+    $script:B158Audit   = [System.Collections.Generic.List[string]]::new()
+    $script:B158Out     = [System.Collections.Generic.List[string]]::new()
+    function Read-Host { param([object] $Prompt) if ($script:B158Answers.Count -eq 0) { throw ('Read-Host de mas: {0}' -f $Prompt) }; return $script:B158Answers.Dequeue() }
+    function Remove-WslDefenderExclusions { param([switch] $IncludeSteam, [string] $SteamPath) $script:B158Removes++; return $script:B158Remove }
+    function Add-WslDefenderExclusions { throw 'no debia agregar exclusiones' }
+    function Write-ActionAudit { param($Action, $Status, $Summary, $Details) $script:B158Audit.Add(('{0}|{1}' -f $Action, $Status)) }
+    function Write-PctkOk   { param([AllowEmptyString()][string] $Text) $script:B158Out.Add(('ok:{0}' -f $Text)) }
+    function Write-PctkHint { param([AllowEmptyString()][string] $Text) $script:B158Out.Add(('hint:{0}' -f $Text)) }
+    function Write-PctkWarn { param([AllowEmptyString()][string] $Text) $script:B158Out.Add(('warn:{0}' -f $Text)) }
+    Invoke-ActionDefenderScan -MachineProfile ([PSCustomObject]@{}) *>&1 | Out-Null
+    return [PSCustomObject]@{ Removes = $script:B158Removes; Audit = @($script:B158Audit); Text = ($script:B158Out -join "`n"); Left = $script:B158Answers.Count }
+}
+[PSCustomObject] $script:B158RemoveOk = [PSCustomObject]@{ Success = $true; Skipped = $false; Applied = @('Path removido: C:\x'); Errors = @(); Reason = 'Exclusiones de Defender removidas (best-effort).' }
+
+Test-SmokeFunction 'Bugs158' '#158a [A][19][Q]: contestar N o Enter NO toca Defender y audita Cancelled' {
+    foreach ($ans in @('n', '')) {
+        $r = Invoke-Bug158DefenderQ -Answers @('Q', $ans) -RemoveResult $script:B158RemoveOk
+        if ($r.Removes -ne 0) { throw ('con "{0}" quito las exclusiones igual ({1} llamadas)' -f $ans, $r.Removes) }
+        if ($r.Left -ne 0) { throw ('con "{0}" no pregunto confirmacion (quedaron {1} respuestas)' -f $ans, $r.Left) }
+        if ($r.Audit -notcontains 'Defender.Exclusions.Undo|Cancelled') { throw ('audit con "{0}": {1}' -f $ans, ($r.Audit -join ' / ')) }
+        if ($r.Text -match 'ok:') { throw ('con "{0}" dijo OK sin hacer nada: {1}' -f $ans, $r.Text) }
+    }
+}
+Test-SmokeFunction 'Bugs158' '#158a [A][19][Q]: contestar S quita una vez; Defender ausente (Skipped) no dice OK' {
+    $r = Invoke-Bug158DefenderQ -Answers @('Q', 's') -RemoveResult $script:B158RemoveOk
+    if ($r.Removes -ne 1) { throw ('con "s" esperaba 1 llamada, hubo {0}' -f $r.Removes) }
+    if ($r.Audit -notcontains 'Defender.Exclusions.Undo|Success') { throw ('audit: {0}' -f ($r.Audit -join ' / ')) }
+    $sk = [PSCustomObject]@{ Success = $true; Skipped = $true; Reason = 'Defender no disponible. Nada que remover.'; Applied = @(); Errors = @() }
+    $r2 = Invoke-Bug158DefenderQ -Answers @('Q', 's') -RemoveResult $sk
+    if ($r2.Text -match 'ok:') { throw ('Skipped y dijo OK: {0}' -f $r2.Text) }
+    if ($r2.Text -notmatch 'Defender no disponible') { throw ('Skipped sin el motivo: {0}' -f $r2.Text) }
+    if ($r2.Audit -notcontains 'Defender.Exclusions.Undo|Info') { throw ('audit Skipped: {0}' -f ($r2.Audit -join ' / ')) }
+}
+
 # ─── #98: lector de eventos del sistema (tests en tests/eventos.ps1) ──────────
 . (Join-Path $PSScriptRoot 'eventos.ps1')
 
