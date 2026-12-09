@@ -10071,6 +10071,37 @@ Test-SmokeFunction 'Bugs158' '#158c handler [A][7]: informa lo que Export-Window
     }
 }
 
+# (d) Editor de receta nombrada: "(actual: N/A)" en HVCI, HAGS y USB porque pedia
+# propiedades que esas funciones no devuelven. Handler [2][1] (Invoke-NamedProfileNew)
+# hasta el "Guardar?", que se contesta N (no escribe la receta). Los Get-*Status
+# devuelven la FORMA REAL de cada funcion con valores fijos.
+Test-SmokeFunction 'Bugs158' '#158d handler [2][1]: el editor muestra el estado actual de HVCI, HAGS, USB y Game Mode (no N/A)' {
+    Set-StrictMode -Version Latest
+    $ErrorActionPreference = 'Stop'
+    $script:B158Work  = [System.Collections.Generic.List[string]]::new()
+    $script:B158Audit = [System.Collections.Generic.List[string]]::new()
+    function Read-Host { param([object] $Prompt) if ([string] $Prompt -like '*Confirmar*') { return 'n' }; return '' }
+    function Write-PctkWork { param([AllowEmptyString()][string] $Text) $script:B158Work.Add($Text) }
+    function Write-ActionAudit { param($Action, $Status, $Summary, $Details) $script:B158Audit.Add(('{0}|{1}' -f $Action, $Status)) }
+    function Save-NamedProfile { throw 'no debia guardar: el Guardar? se contesto N' }
+    function Get-InstalledGames { return @() }
+    function Get-NamedProfilePreviewLines { param($Profile, $MachineProfile) return @('preview') }
+    function Get-CoreIsolationStatus {
+        [PSCustomObject]@{ VbsConfigured = $true; VbsRunning = $true; HvciConfigured = $true; HvciRunning = $true; HypervisorPresent = $true
+                           HvciRegistryEnabled = 1; VbsRegistryEnabled = 1; SecurityServicesConfigured = @(2); SecurityServicesRunning = @(2) }
+    }
+    function Get-HagsStatus { [PSCustomObject]@{ Mode = 'Off'; RawValue = 1; RegistryPath = 'HKLM:\x'; RestartPending = $false } }
+    function Get-UsbSelectiveSuspendStatus { [PSCustomObject]@{ AcValueIndex = 1; DcValueIndex = 1; RegistryGlobalDisabled = $null; IsHiddenInGui = $false; SubgroupGuid = 'g'; SettingGuid = 's' } }
+    function Get-GameModeStatus { [PSCustomObject]@{ AutoGameModeEnabled = $true; AllowAutoGameMode = $true; EffectiveState = 'On'; RegistryPath = 'HKCU:\x' } }
+    Invoke-NamedProfileNew -MachineProfile ([PSCustomObject]@{ Tier = 'Mid' }) *>&1 | Out-Null
+    if ($script:B158Audit -notcontains 'Profile.Apply.Named|Cancelled') { throw ('no llego al Guardar? del handler: {0}' -f ($script:B158Audit -join ' / ')) }
+    foreach ($want in @(@('HVCI', 'On'), @('HAGS', 'Off'), @('USB Selective Suspend', 'On'), @('Game Mode', 'On'))) {
+        [string[]] $line = @($script:B158Work | Where-Object { $_ -like ('*{0}*(actual:*' -f $want[0]) })
+        if ($line.Count -ne 1) { throw ('linea de {0}: {1} coincidencias' -f $want[0], $line.Count) }
+        if ($line[0] -notmatch ('\(actual: {0}\)' -f [regex]::Escape($want[1]))) { throw ('{0}: esperaba "(actual: {1})"; got "{2}"' -f $want[0], $want[1], $line[0].Trim()) }
+    }
+}
+
 # ─── #98: lector de eventos del sistema (tests en tests/eventos.ps1) ──────────
 . (Join-Path $PSScriptRoot 'eventos.ps1')
 
