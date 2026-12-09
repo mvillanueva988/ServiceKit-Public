@@ -7072,6 +7072,162 @@ Test-SmokeFunction 'Apps' '#52: Invoke-ActionApps completo con el job REAL (hand
     Invoke-ActionApps -MachineProfile ([PSCustomObject]@{ Dummy = $true })
 }
 
+# --- #52: hive privado para el listado Win32 (sin tocar el registro de la PC) ---
+# Get-InstalledWin32Apps lee el registro por .NET desde #52, asi que ya no hay un
+# Get-ItemProperty que shadowear para inyectar apps. En su lugar: adentro del PROCESO
+# DEL JOB (y solo ahi) se carga un hive privado con RegLoadAppKey (archivo en %TEMP%)
+# y se redirigen HKLM y HKCU a ese hive con RegOverridePredefKey. El job lo arma el
+# Start-Win32AppsJob REAL; aca solo se le antepone ese preludio al scriptblock, asi
+# que el cuerpo de Get-InstalledWin32Apps, Start-Job y Wait-ToolkitJobs corren reales.
+# Cada app: @{ Root = 'HKLM'|'WOW'|'HKCU'; Key = '<subclave>'; <Valor> = ... }
+#   [string] -> REG_SZ · [int] -> REG_DWORD de 4 bytes ·
+#   @{ Type = <REG_*>; Bytes = [byte[]] } -> crudo (para armar valores mal formados).
+function New-SmokeUninstallHivePrelude {
+    param([string] $HivePath, [object[]] $Apps)
+    [hashtable] $roots = @{
+        HKLM = 'm\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\'
+        WOW  = 'm\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\'
+        HKCU = 'u\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\'
+    }
+    $q = { param([string] $s) "'" + $s.Replace("'", "''") + "'" }
+    $sb = [System.Text.StringBuilder]::new()
+    [void] $sb.AppendLine(@'
+Add-Type -TypeDefinition @"
+using System; using System.Runtime.InteropServices;
+public static class Pctk52AppHive {
+  [DllImport("advapi32.dll", CharSet=CharSet.Unicode)] public static extern int RegLoadAppKey(string file, out IntPtr hkey, int sam, int options, int reserved);
+  [DllImport("advapi32.dll", CharSet=CharSet.Unicode)] public static extern int RegCreateKeyEx(IntPtr hkey, string sub, int r, string cls, int opt, int sam, IntPtr sa, out IntPtr res, out int disp);
+  [DllImport("advapi32.dll", CharSet=CharSet.Unicode)] public static extern int RegSetValueEx(IntPtr hkey, string name, int reserved, int type, byte[] data, int cb);
+  [DllImport("advapi32.dll")] public static extern int RegOverridePredefKey(IntPtr hkey, IntPtr newKey);
+}
+"@
+# Los modulos se cargan ANTES de redirigir HKLM: el autoload lee HKLM y falla.
+Import-Module Microsoft.PowerShell.Management, Microsoft.PowerShell.Utility
+function New-P52Key([string] $sub) {
+    [IntPtr] $k = [IntPtr]::Zero; [int] $d = 0
+    [int] $rc = [Pctk52AppHive]::RegCreateKeyEx($p52Root, $sub, 0, $null, 0, 0xF003F, [IntPtr]::Zero, [ref] $k, [ref] $d)
+    if ($rc -ne 0) { throw "RegCreateKeyEx $sub rc=$rc" }
+    return $k
+}
+function Set-P52Value([IntPtr] $k, [string] $name, [int] $type, [byte[]] $data) {
+    [int] $rc = [Pctk52AppHive]::RegSetValueEx($k, $name, 0, $type, $data, $data.Length)
+    if ($rc -ne 0) { throw "RegSetValueEx $name rc=$rc" }
+}
+'@)
+    [void] $sb.AppendLine('[IntPtr] $p52Root = [IntPtr]::Zero')
+    [void] $sb.AppendLine('[int] $p52rc = [Pctk52AppHive]::RegLoadAppKey(' + (& $q $HivePath) + ', [ref] $p52Root, 0xF003F, 0, 0)')
+    [void] $sb.AppendLine('if ($p52rc -ne 0) { throw "RegLoadAppKey rc=$p52rc" }')
+    [void] $sb.AppendLine('$p52Lm = New-P52Key ''m''')
+    [void] $sb.AppendLine('$p52Cu = New-P52Key ''u''')
+    foreach ($app in $Apps) {
+        [void] $sb.AppendLine('$p52k = New-P52Key ' + (& $q ($roots[[string] $app.Root] + [string] $app.Key)))
+        foreach ($name in @($app.Keys | Where-Object { $_ -ne 'Root' -and $_ -ne 'Key' })) {
+            $v = $app[$name]
+            [int] $type = 0
+            [byte[]] $bytes = @()
+            if ($v -is [string]) { $type = 1; $bytes = [Text.Encoding]::Unicode.GetBytes($v + [char]0) }
+            elseif ($v -is [int]) { $type = 4; $bytes = [BitConverter]::GetBytes([int] $v) }
+            else { $type = [int] $v.Type; $bytes = [byte[]] $v.Bytes }
+            [void] $sb.AppendLine(('Set-P52Value $p52k {0} {1} ([byte[]]@({2}))' -f (& $q $name), $type, ($bytes -join ',')))
+        }
+    }
+    [void] $sb.AppendLine('$null = [Pctk52AppHive]::RegOverridePredefKey([IntPtr]0x80000002, $p52Lm)   # HKEY_LOCAL_MACHINE')
+    [void] $sb.AppendLine('$null = [Pctk52AppHive]::RegOverridePredefKey([IntPtr]0x80000001, $p52Cu)   # HKEY_CURRENT_USER')
+    return $sb.ToString()
+}
+
+# Corre $Body con el job Win32AppsLoad apuntado a un hive privado con $Apps.
+function Invoke-SmokeWithUninstallHive {
+    param([object[]] $Apps, [scriptblock] $Body)
+    [string] $hive = Join-Path $env:TEMP ('pctk52-' + [guid]::NewGuid().ToString('N') + '.dat')
+    $script:Hive52 = @{
+        Prelude = New-SmokeUninstallHivePrelude -HivePath $hive -Apps $Apps
+        # Sin restaurar el override el proceso del job muere al cerrarse (PSSessionStateBroken).
+        Postlude = @'
+$null = [Pctk52AppHive]::RegOverridePredefKey([IntPtr]0x80000002, [IntPtr]::Zero)
+$null = [Pctk52AppHive]::RegOverridePredefKey([IntPtr]0x80000001, [IntPtr]::Zero)
+'@
+        OrigJob = ${function:Invoke-AsyncToolkitJob}
+    }
+    try {
+        function Invoke-AsyncToolkitJob { param([scriptblock] $ScriptBlock, [string] $JobName, [object[]] $ArgumentList)
+            if ($JobName -eq 'Win32AppsLoad') {
+                $ScriptBlock = [scriptblock]::Create($script:Hive52.Prelude + "`ntry {`n" +
+                    $ScriptBlock.ToString() + "`n} finally {`n" + $script:Hive52.Postlude + "`n}")
+            }
+            return & $script:Hive52.OrigJob -ScriptBlock $ScriptBlock -JobName $JobName }
+        & $Body
+    }
+    finally {
+        Remove-Variable -Name Hive52 -Scope Script -ErrorAction SilentlyContinue
+        # El proceso del job puede seguir vivo un instante con el hive tomado: reintentar.
+        foreach ($f in @($hive, "$hive.LOG1", "$hive.LOG2")) {
+            for ([int] $i = 0; $i -lt 30 -and (Test-Path -LiteralPath $f); $i++) {
+                Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue
+                if (Test-Path -LiteralPath $f) { Start-Sleep -Milliseconds 100 }
+            }
+        }
+    }
+}
+
+Test-SmokeFunction 'Apps' '#52: un REG_DWORD de 8 bytes en Uninstall no tumba el listado ni pierde la app (handler + job real)' {
+    # POR QUE ESTE TEST: causa confirmada de #52 (PC de Lucio, 2026-08-24). Un
+    # REG_DWORD con mas de 4 bytes en una subclave Uninstall hace que el provider de
+    # registro de PS 5.1 (Get-ItemProperty) tire InvalidCastException TERMINANTE, por
+    # encima de -ErrorAction SilentlyContinue. El job termina 'Completed' con ese error
+    # adentro y el Receive-Job de Wait-ToolkitJobs lo sube como crash del handler.
+    # Corre el HANDLER con el job real contra un hive privado (ver el helper de arriba).
+    $ErrorActionPreference = 'Stop'   # espejar main.ps1
+    Set-StrictMode -Version Latest
+
+    [object[]] $apps = @(
+        @{ Root = 'HKLM'; Key = 'AppSana'; DisplayName = 'PCTk52 App Sana'; DisplayVersion = '1.2.3'; Publisher = 'PCTk52 Pub'; UninstallString = 'C:\x\unins.exe' }
+        # El valor que rompe: REG_DWORD (tipo 4) con 8 bytes de datos (2048 KB).
+        @{ Root = 'HKLM'; Key = 'AppRota'; DisplayName = 'PCTk52 App Rota'; DisplayVersion = '9.9'; Publisher = 'PCTk52 Pub'; UninstallString = 'C:\x\unins.exe'
+           EstimatedSize = @{ Type = 4; Bytes = [byte[]](0,8,0,0,0,0,0,0) } }
+        @{ Root = 'WOW';  Key = 'AppWow';  DisplayName = 'PCTk52 App Wow';  DisplayVersion = '3.0'; Publisher = 'PCTk52 Pub'; UninstallString = 'C:\x\unins.exe' }
+        @{ Root = 'HKCU'; Key = 'AppHkcu'; DisplayName = 'PCTk52 App Hkcu'; DisplayVersion = '4.0'; Publisher = 'PCTk52 Pub'; UninstallString = 'C:\x\unins.exe' }
+    )
+    $script:App52 = @{
+        Host  = [System.Collections.Generic.List[string]]::new()
+        Audit = [System.Collections.Generic.List[string]]::new()
+    }
+    try {
+        function Read-Host { param([string]$Prompt) return 'V' }   # 'V' = volver; NO desinstala nada
+        function Write-Host { param($Object) $script:App52.Host.Add([string] ($Object -join ' ')) }
+        function Write-PctkWork { }
+        function Write-PctkHint { }
+        function Write-PctkWarn { }
+        function Write-PctkErr  { }
+        function Write-PctkLine { }
+        function Write-ActionAudit { param($Action, $Status, $Summary, $Details)
+            $script:App52.Audit.Add(('{0}|{1}|{2}' -f $Action, $Status, $Summary)) }
+
+        # Con el bug: el handler tira aca (RemoteException desde Receive-Job).
+        Invoke-SmokeWithUninstallHive -Apps $apps -Body {
+            Invoke-ActionApps -MachineProfile ([PSCustomObject]@{ Dummy = $true })
+        }
+
+        # Y no alcanza con no tirar: la app del valor roto y las de las 3 raices tienen
+        # que estar (un fix que saltee la clave rota o la rama entera da FAIL aca).
+        [string[]] $ok = @($script:App52.Audit | Where-Object { $_ -like 'Apps.List|Success|*' })
+        if ($ok.Count -ne 1 -or $ok[0] -notmatch '\|Win32=4 ') {
+            throw ('se esperaban 4 apps Win32 del hive de prueba; audit: {0}' -f ($script:App52.Audit -join ' ; '))
+        }
+        [string] $listado = $script:App52.Host -join "`n"
+        foreach ($esperada in @('PCTk52 App Rota', 'PCTk52 App Sana', 'PCTk52 App Wow', 'PCTk52 App Hkcu')) {
+            if ($listado -notmatch [regex]::Escape($esperada)) { throw ('falta en el listado: ' + $esperada) }
+        }
+        # Mismos campos que antes para una clave sana (version y editor llegan al render).
+        if ($listado -notmatch 'PCTk52 App Sana\s+1\.2\.3\s+PCTk52 Pub') {
+            throw ('la fila de la app sana no trae version/editor: ' + $listado)
+        }
+    }
+    finally {
+        Remove-Variable -Name App52 -Scope Script -ErrorAction SilentlyContinue
+    }
+}
+
 # ─── #77: desinstalador de Apps.ps1 (parser, 3010/1641, componentes del sistema, UI) ───
 # Harness: corre el HANDLER REAL (Invoke-ActionApps) con Win32AppsJob/UwpAppsJob/
 # Invoke-JobWithProgress, Read-Host, Confirm-Action, Start-Process y Write-* shadoweados.
@@ -7303,14 +7459,24 @@ Test-SmokeFunction 'Apps' '#83 handler: Remove-AppxPackage corre con progreso su
 }
 
 Test-SmokeFunction 'Apps' '#77 Get-InstalledWin32Apps: SystemComponent fuera por default, dentro con el switch (coleccion de 1)' {
+    # Desde #52 el listado lee el registro por .NET: las fixtures van a un hive privado
+    # (Invoke-SmokeWithUninstallHive) en vez de shadowear Get-ItemProperty, y corre el job real.
     $ErrorActionPreference = 'Stop'
-    function Get-ItemProperty { param($Path, $ErrorAction)
-        [PSCustomObject]@{ DisplayName = 'Visible App'; DisplayVersion = '1'; UninstallString = 'x' }
-        [PSCustomObject]@{ DisplayName = 'Hidden Comp'; SystemComponent = 1; UninstallString = 'y' } }
-    $off = @(Get-InstalledWin32Apps)
+    Set-StrictMode -Version Latest
+    [object[]] $apps = @(
+        @{ Root = 'HKLM'; Key = 'Visible'; DisplayName = 'Visible App'; DisplayVersion = '1'; UninstallString = 'x' }
+        @{ Root = 'HKLM'; Key = 'Hidden';  DisplayName = 'Hidden Comp'; SystemComponent = 1; UninstallString = 'y' }
+    )
+    [object[]] $off = @()
+    [object[]] $on  = @()
+    Invoke-SmokeWithUninstallHive -Apps $apps -Body {
+        $script:Off77 = @((Invoke-JobWithProgress -Jobs @((Start-Win32AppsJob)) -Activity 'smoke #77 off' -TimeoutSeconds 120)[0])
+        $script:On77  = @((Invoke-JobWithProgress -Jobs @((Start-Win32AppsJob -IncludeSystemComponents)) -Activity 'smoke #77 on' -TimeoutSeconds 120)[0])
+    }
+    try { $off = @($script:Off77); $on = @($script:On77) }
+    finally { Remove-Variable -Name Off77, On77 -Scope Script -ErrorAction SilentlyContinue }
     if ($off.Count -ne 1 -or $off[0].Name -ne 'Visible App') { throw ('off: {0} items' -f $off.Count) }
     if ($off[0].IsSystemComponent) { throw 'Visible App marcada como componente' }
-    $on = @(Get-InstalledWin32Apps -IncludeSystemComponents)
     if ($on.Count -ne 2) { throw ('on: {0} items' -f $on.Count) }
     $h = @($on | Where-Object Name -eq 'Hidden Comp')
     if ($h.Count -ne 1 -or -not $h[0].IsSystemComponent) { throw 'on: Hidden Comp no marcado' }
