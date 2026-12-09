@@ -10268,6 +10268,136 @@ Test-SmokeFunction 'Bugs158' '#158d handler [2][1]: el editor muestra el estado 
     }
 }
 
+# ─── #156: OOSU10 se verifica por firma Authenticode (Bootstrap-Tools.ps1) ────
+# Corre el FLUJO real de Bootstrap-Tools.ps1 (copia en un dir temporal, manifest
+# propio, descarga contra un HttpListener en loopback) con Get-AuthenticodeSignature
+# shadoweado. No baja nada de internet ni ejecuta OOSU10.
+function Invoke-Boot156 {
+    param(
+        [string] $Status = 'Valid', [string] $Cn = 'O&O Software GmbH',
+        [string] $Sha256 = '', [string] $Signer = 'O&O Software GmbH',
+        [string] $Validated = '99.0.0.0', [switch] $RequireHash
+    )
+    [string] $tmp = Join-Path $env:TEMP ('pctk-b156-' + [System.Guid]::NewGuid().ToString('N'))
+    [void] (New-Item -ItemType Directory -Path (Join-Path $tmp 'tools') -Force)
+    [string] $srcExe = Join-Path $env:SystemRoot 'System32\whoami.exe'
+    [byte[]] $payload = [System.IO.File]::ReadAllBytes($srcExe)
+    if ($Sha256 -eq 'CORRECTO') { $Sha256 = (Get-FileHash -LiteralPath $srcExe -Algorithm SHA256).Hash }
+    $listener = $null; $ps = $null
+    try {
+        [int] $port = 0
+        foreach ($try in 1..20) {
+            $port = Get-Random -Minimum 20000 -Maximum 60000
+            $listener = [System.Net.HttpListener]::new()
+            $listener.Prefixes.Add(('http://127.0.0.1:{0}/' -f $port))
+            try { $listener.Start(); break } catch { $listener.Close(); $listener = $null }
+        }
+        if ($null -eq $listener) { throw 'no pude abrir un HttpListener en loopback' }
+        $ps = [powershell]::Create()
+        [void] $ps.AddScript({
+            param($l, $bytes)
+            while ($l.IsListening) {
+                try { $c = $l.GetContext() } catch { break }
+                $c.Response.ContentLength64 = $bytes.Length
+                $c.Response.OutputStream.Write($bytes, 0, $bytes.Length)
+                $c.Response.Close()
+            }
+        }).AddArgument($listener).AddArgument($payload)
+        [void] $ps.BeginInvoke()
+
+        $entry = [ordered]@{
+            name = 'fake156'; filename = 'FAKE156.exe'; launchExe = 'FAKE156.exe'
+            url = ('http://127.0.0.1:{0}/FAKE156.exe' -f $port)
+            updatePolicy = 'latest'; sha256 = $Sha256
+        }
+        if ($Signer) { $entry['signer'] = $Signer; $entry['validatedVersion'] = $Validated }
+        [System.IO.File]::WriteAllText((Join-Path $tmp 'tools\manifest.json'),
+            ([ordered]@{ tools = @($entry) } | ConvertTo-Json -Depth 5), (New-Object System.Text.UTF8Encoding($false)))
+        Copy-Item -LiteralPath (Join-Path $repoRoot 'Bootstrap-Tools.ps1') -Destination (Join-Path $tmp 'Bootstrap-Tools.ps1')
+
+        $global:Sig156 = @{ Status = $Status; Cn = $Cn }
+        function Get-AuthenticodeSignature {
+            param([string] $FilePath, [string] $LiteralPath)
+            $cert = $null
+            if ($global:Sig156.Cn) {
+                $cert = [PSCustomObject]@{}
+                $cert | Add-Member -MemberType ScriptMethod -Name GetNameInfo -Value { param($type, $issuer) return $global:Sig156.Cn }
+            }
+            [PSCustomObject]@{ Status = $global:Sig156.Status; StatusMessage = ('shadow:' + $global:Sig156.Status); SignerCertificate = $cert }
+        }
+        [string] $bootPath = Join-Path $tmp 'Bootstrap-Tools.ps1'
+        [object[]] $raw = @()
+        if ($RequireHash) { $raw = @(& $bootPath -RequireHash *>&1) } else { $raw = @(& $bootPath *>&1) }
+        [string[]] $lines = @($raw | ForEach-Object { [string] $_ })
+        [string] $joined = $lines -join "`n"
+        [PSCustomObject]@{
+            Out    = $joined
+            Exists = (Test-Path -LiteralPath (Join-Path $tmp 'tools\bin\FAKE156.exe'))
+            Failed = ($joined -match '\b1 fallido')
+        }
+    } finally {
+        if ($null -ne $listener) { try { $listener.Stop(); $listener.Close() } catch { } }
+        if ($null -ne $ps) { $ps.Dispose() }
+        Remove-Variable -Name Sig156 -Scope Global -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+Test-SmokeFunction 'Firma156' '#156 Valid + CN esperado: pasa, avisa firma OK y el archivo queda' {
+    $r = Invoke-Boot156
+    if (-not $r.Exists) { throw ('el archivo no quedo: ' + $r.Out) }
+    if ($r.Out -notmatch 'firma OK') { throw ('falta "firma OK": ' + $r.Out) }
+    if ($r.Failed) { throw ('conto un fallido: ' + $r.Out) }
+}
+Test-SmokeFunction 'Firma156' '#156 Valid + OTRO CN: rechaza y el archivo no queda' {
+    $r = Invoke-Boot156 -Cn 'Otro Editor SA'
+    if ($r.Exists) { throw 'el archivo con CN ajeno quedo en bin' }
+    if (-not $r.Failed) { throw ('no conto el fallido: ' + $r.Out) }
+    if ($r.Out -notmatch 'Otro Editor SA') { throw ('el mensaje no dice el CN obtenido: ' + $r.Out) }
+}
+Test-SmokeFunction 'Firma156' '#156 NotSigned: rechaza y el archivo no queda' {
+    $r = Invoke-Boot156 -Status 'NotSigned' -Cn ''
+    if ($r.Exists) { throw 'un binario sin firma quedo en bin' }
+    if (-not $r.Failed) { throw ('no conto el fallido: ' + $r.Out) }
+    if ($r.Out -notmatch 'NotSigned') { throw ('el mensaje no dice el Status: ' + $r.Out) }
+    # el Status se chequea aparte del CN: NotSigned con el CN esperado tambien se rechaza
+    $r2 = Invoke-Boot156 -Status 'NotSigned'
+    if ($r2.Exists) { throw 'NotSigned con CN esperado quedo en bin: el Status no se chequea por separado' }
+}
+Test-SmokeFunction 'Firma156' '#156 HashMismatch (firma rota con CN correcto): rechaza' {
+    $r = Invoke-Boot156 -Status 'HashMismatch'
+    if ($r.Exists) { throw 'un binario con HashMismatch quedo en bin' }
+    if (-not $r.Failed) { throw ('no conto el fallido: ' + $r.Out) }
+}
+Test-SmokeFunction 'Firma156' '#156 FileVersion > validatedVersion: aviso amarillo, NO bloquea' {
+    $r = Invoke-Boot156 -Validated '1.0.0.0'
+    if (-not $r.Exists) { throw ('el aviso bloqueo la descarga: ' + $r.Out) }
+    if ($r.Out -notmatch 'no se validaron contra la versi') { throw ('falta el aviso de version: ' + $r.Out) }
+    $r2 = Invoke-Boot156 -Validated '99.0.0.0'
+    if ($r2.Out -match 'no se validaron contra la versi') { throw ('aviso de version con FileVersion <= validada: ' + $r2.Out) }
+}
+Test-SmokeFunction 'Firma156' '#156 -RequireHash con signer verificado no lo rechaza; sin hash ni signer sigue rechazando' {
+    $r = Invoke-Boot156 -RequireHash
+    if (-not $r.Exists) { throw ('-RequireHash rechazo una entrada con firma verificada: ' + $r.Out) }
+    $r2 = Invoke-Boot156 -RequireHash -Signer ''
+    if ($r2.Exists) { throw '-RequireHash dejo pasar una entrada sin hash ni signer' }
+}
+Test-SmokeFunction 'Firma156' '#156 entrada con sha256: sigue el camino del hash (no consulta la firma)' {
+    $r = Invoke-Boot156 -Sha256 'CORRECTO' -Status 'NotSigned' -Cn ''
+    if (-not $r.Exists) { throw ('hash correcto rechazado por la firma: ' + $r.Out) }
+    if ($r.Out -notmatch 'hash OK') { throw ('falta "hash OK": ' + $r.Out) }
+    $r2 = Invoke-Boot156 -Sha256 ('0' * 64)
+    if ($r2.Exists) { throw 'hash distinto: el archivo quedo' }
+    if ($r2.Out -notmatch 'hash no coincide') { throw ('falta "hash no coincide": ' + $r2.Out) }
+}
+Test-SmokeFunction 'Firma156' '#156 manifest real: shutup10 trae signer y validatedVersion' {
+    $m = Get-Content -LiteralPath (Join-Path $repoRoot 'tools\manifest.json') -Raw | ConvertFrom-Json
+    $t = @($m.tools | Where-Object { $_.name -eq 'shutup10' })
+    if ($t.Count -ne 1) { throw 'shutup10 no esta (o esta repetido) en el manifest' }
+    if ($null -eq $t[0].PSObject.Properties['signer'] -or $t[0].signer -ne 'O&O Software GmbH') { throw 'shutup10 sin signer = "O&O Software GmbH"' }
+    if ($null -eq $t[0].PSObject.Properties['validatedVersion'] -or $t[0].validatedVersion -ne '3.7.1143') { throw 'shutup10 sin validatedVersion = 3.7.1143' }
+}
+
 # ─── #98: lector de eventos del sistema (tests en tests/eventos.ps1) ──────────
 . (Join-Path $PSScriptRoot 'eventos.ps1')
 
