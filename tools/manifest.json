@@ -46,7 +46,9 @@
             "url": "https://dl5.oo-software.com/files/ooshutup10/OOSU10.exe",
             "updatePolicy": "latest",
             "approxSizeMB": 86,
-            "sha256": ""
+            "sha256": "",
+            "signer": "O&O Software GmbH",
+            "validatedVersion": "3.7.1143"
         },
         {
             "name": "bcu",
