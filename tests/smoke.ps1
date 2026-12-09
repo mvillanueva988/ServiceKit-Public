@@ -10019,6 +10019,58 @@ Test-SmokeFunction 'Bugs158' '#158b handler [7]: prediccion que no se puede atri
     foreach ($x in $disks) { if ([string] $x.Alert -ne 'CRIT') { throw ('{0} quedo {1}: una prediccion sin dueno no puede bajar a OK' -f $x.Name, $x.Alert) } }
 }
 
+# (c) [A][7] backup de drivers informaba cuantos habia en la lista filtrada, no
+# cuantos exporto. Handler completo: el bloque del job corre en un job REAL (como
+# Start-Job en produccion) con DISM y pnputil sombreados. Fixture: 4 drivers OEM
+# (1 de Microsoft no-Net, fuera del filtro) y Export-WindowsDriver -Online, que
+# exporta TODOS los OEM, devuelve solo 2 (los que exporto de verdad).
+Test-SmokeFunction 'Bugs158' '#158c handler [A][7]: informa lo que Export-WindowsDriver exporto, no el largo de la lista filtrada' {
+    Set-StrictMode -Version Latest
+    $ErrorActionPreference = 'Stop'
+    $script:B158Block = $null
+    $script:B158Dest  = ''
+    $script:B158Audit = [System.Collections.Generic.List[string]]::new()
+    function Invoke-AsyncToolkitJob { param([scriptblock] $ScriptBlock, [string] $JobName, [object[]] $ArgumentList) $script:B158Block = $ScriptBlock; return 'job-falso' }
+    function Invoke-JobWithProgress {
+        param($Jobs, $Activity, $TimeoutSeconds)
+        if ($null -eq $script:B158Block) { throw 'el handler no armo el job' }
+        $j = Start-Job -ScriptBlock {
+            param([string] $Text)
+            Set-StrictMode -Version Latest
+            function Get-WindowsDriver {
+                [CmdletBinding()] param([switch] $Online, [switch] $All)
+                [PSCustomObject]@{ Driver = 'oem1.inf'; ProviderName = 'NVIDIA';    ClassName = 'Display' }
+                [PSCustomObject]@{ Driver = 'oem2.inf'; ProviderName = 'Realtek';   ClassName = 'Net' }
+                [PSCustomObject]@{ Driver = 'oem3.inf'; ProviderName = 'Intel';     ClassName = 'System' }
+                [PSCustomObject]@{ Driver = 'oem4.inf'; ProviderName = 'Microsoft'; ClassName = 'Printer' }
+            }
+            function Export-WindowsDriver {
+                [CmdletBinding()] param([switch] $Online, [string] $Destination)
+                [PSCustomObject]@{ Driver = 'oem1.inf'; OriginalFileName = 'nv_dispi.inf' }
+                [PSCustomObject]@{ Driver = 'oem2.inf'; OriginalFileName = 'rt640x64.inf' }
+            }
+            function pnputil { throw 'no debia caer a pnputil: la exportacion masiva anduvo' }
+            & ([scriptblock]::Create($Text))
+        } -ArgumentList @($script:B158Block.ToString())
+        try {
+            if (-not (Wait-Job $j -Timeout 120)) { throw 'el job no termino' }
+            $d = Receive-Job $j -ErrorAction Stop
+        } finally { Remove-Job $j -Force -ErrorAction SilentlyContinue }
+        if ($null -ne $d -and $d.PSObject.Properties['Destination']) { $script:B158Dest = [string] $d.Destination }
+        return , @($d)
+    }
+    function Write-ActionAudit { param($Action, $Status, $Summary, $Details) $script:B158Audit.Add(('{0}|{1}|{2}' -f $Action, $Status, $Summary)) }
+    try {
+        Invoke-ActionDriverBackup -MachineProfile ([PSCustomObject]@{}) *>&1 | Out-Null
+        [string[]] $au = @($script:B158Audit | Where-Object { $_ -like 'Drivers.Backup|Success|*' })
+        if ($au.Count -ne 1) { throw ('audit: {0}' -f ($script:B158Audit -join ' / ')) }
+        # 2 exportados de 4 OEM (Export-WindowsDriver -Online exporta todos los OEM, no solo los filtrados).
+        if ($au[0] -ne 'Drivers.Backup|Success|2/4 drivers') { throw ('esperaba "2/4 drivers"; el handler informo: {0}' -f $au[0]) }
+    } finally {
+        if ($script:B158Dest -like '*driver_backup*') { Remove-Item -LiteralPath $script:B158Dest -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+}
+
 # ─── #98: lector de eventos del sistema (tests en tests/eventos.ps1) ──────────
 . (Join-Path $PSScriptRoot 'eventos.ps1')
 
