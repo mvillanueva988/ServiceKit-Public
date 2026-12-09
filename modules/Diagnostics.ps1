@@ -374,20 +374,21 @@ function Backup-Drivers {
 
     # Exportar al destino. Export-WindowsDriver exporta los .inf + binarios asociados.
     [int]    $exported = 0
+    [int]    $total    = $targets.Count
     [string] $lastError = ''
 
-    foreach ($drv in $targets) {
-        try {
-            Export-WindowsDriver -Online -Destination $destFolder `
-                -ErrorAction Stop | Out-Null
-            # Export-WindowsDriver exporta TODOS de una vez; salimos del loop después del primero exitoso
-            $exported = $targets.Count
-            break
-        }
-        catch {
-            $lastError = $_.Exception.Message
-            break
-        }
+    # Export-WindowsDriver -Online exporta TODOS los drivers OEM de una vez (no
+    # solo los filtrados) y devuelve un objeto por driver exportado. #158: antes se
+    # informaba $targets.Count sin mirar lo que devolvia; ahora se cuenta lo que
+    # exporto de verdad, contra el total de drivers OEM.
+    try {
+        [object[]] $exportedObjs = @(Export-WindowsDriver -Online -Destination $destFolder -ErrorAction Stop)
+        $exported = $exportedObjs.Count
+        if ($exported -gt 0) { $total = $allDrivers.Count }
+        else { $lastError = 'Export-WindowsDriver no exporto ningun driver.' }
+    }
+    catch {
+        $lastError = $_.Exception.Message
     }
 
     # Si la exportación masiva falló, intentar driver a driver via pnputil
@@ -413,7 +414,7 @@ function Backup-Drivers {
         Success     = ($exported -gt 0)
         Destination = $destFolder
         Exported    = $exported
-        Total       = $targets.Count
+        Total       = $total
         Message     = if ($exported -gt 0) { 'Backup completado.' } else { $lastError }
     }
 }

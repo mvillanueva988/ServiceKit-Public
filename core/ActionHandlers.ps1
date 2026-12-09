@@ -1270,7 +1270,23 @@ function Invoke-ActionDefenderScan {
     }
 
     if ($dsub -eq 'Q') {
+        # #158: antes quitaba sin preguntar y decia OK sin mirar el resultado.
+        # Muta la seguridad del cliente: confirmacion explicita, default NO.
+        if (-not (Confirm-Action -Title 'Quitar de Defender las exclusiones de desarrollo?' -Lines @(
+            'Quita las exclusiones de WSL2 (rootfs de las distros), Docker Desktop y VS Code que agrega [D].',
+            'Defender vuelve a escanear esas carpetas y procesos en cada acceso.',
+            'Exclusiones agregadas a mano por otras rutas no se tocan.'
+        ) -DefaultYes:$false)) {
+            Write-PctkHint '  Cancelado.'
+            Write-ActionAudit -Action 'Defender.Exclusions.Undo' -Status 'Cancelled'
+            return
+        }
         $rq = Remove-WslDefenderExclusions
+        if ($null -ne $rq -and $rq.PSObject.Properties['Skipped'] -and [bool]$rq.Skipped) {
+            Write-PctkHint ('  {0}' -f $rq.Reason)
+            Write-ActionAudit -Action 'Defender.Exclusions.Undo' -Status 'Info' -Summary 'skipped'
+            return
+        }
         Write-PctkOk '  [OK] Exclusiones de desarrollo quitadas.'
         Write-ActionAudit -Action 'Defender.Exclusions.Undo' -Status 'Success' -Details $rq
         return

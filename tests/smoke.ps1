@@ -10075,6 +10075,199 @@ Test-SmokeFunction 'Stamp' 'MedicionFps Get-FpsBatches: lotes con dir viejo (yyy
     } finally { Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
+# ─── #158: bugs re-verificados por el mapa de codigo (2026-12-08) ─────────────
+# Cada test corre el HANDLER que dispara el bug, con lo que muta o lee el sistema
+# sombreado y Read-Host contestando desde una cola.
+
+# (a) [A][19][Q] quitaba las exclusiones de Defender sin preguntar y decia OK sin
+# mirar el resultado. Remove-WslDefenderExclusions va sombreada: cuenta llamadas.
+function Invoke-Bug158DefenderQ {
+    param([string[]] $Answers, [PSCustomObject] $RemoveResult)
+    Set-StrictMode -Version Latest
+    $ErrorActionPreference = 'Stop'
+    $script:B158Answers = [System.Collections.Generic.Queue[string]]::new()
+    foreach ($a in $Answers) { $script:B158Answers.Enqueue($a) }
+    $script:B158Removes = 0
+    $script:B158Remove  = $RemoveResult
+    $script:B158Audit   = [System.Collections.Generic.List[string]]::new()
+    $script:B158Out     = [System.Collections.Generic.List[string]]::new()
+    function Read-Host { param([object] $Prompt) if ($script:B158Answers.Count -eq 0) { throw ('Read-Host de mas: {0}' -f $Prompt) }; return $script:B158Answers.Dequeue() }
+    function Remove-WslDefenderExclusions { param([switch] $IncludeSteam, [string] $SteamPath) $script:B158Removes++; return $script:B158Remove }
+    function Add-WslDefenderExclusions { throw 'no debia agregar exclusiones' }
+    function Write-ActionAudit { param($Action, $Status, $Summary, $Details) $script:B158Audit.Add(('{0}|{1}' -f $Action, $Status)) }
+    function Write-PctkOk   { param([AllowEmptyString()][string] $Text) $script:B158Out.Add(('ok:{0}' -f $Text)) }
+    function Write-PctkHint { param([AllowEmptyString()][string] $Text) $script:B158Out.Add(('hint:{0}' -f $Text)) }
+    function Write-PctkWarn { param([AllowEmptyString()][string] $Text) $script:B158Out.Add(('warn:{0}' -f $Text)) }
+    Invoke-ActionDefenderScan -MachineProfile ([PSCustomObject]@{}) *>&1 | Out-Null
+    return [PSCustomObject]@{ Removes = $script:B158Removes; Audit = @($script:B158Audit); Text = ($script:B158Out -join "`n"); Left = $script:B158Answers.Count }
+}
+[PSCustomObject] $script:B158RemoveOk = [PSCustomObject]@{ Success = $true; Skipped = $false; Applied = @('Path removido: C:\x'); Errors = @(); Reason = 'Exclusiones de Defender removidas (best-effort).' }
+
+Test-SmokeFunction 'Bugs158' '#158a [A][19][Q]: contestar N o Enter NO toca Defender y audita Cancelled' {
+    foreach ($ans in @('n', '')) {
+        $r = Invoke-Bug158DefenderQ -Answers @('Q', $ans) -RemoveResult $script:B158RemoveOk
+        if ($r.Removes -ne 0) { throw ('con "{0}" quito las exclusiones igual ({1} llamadas)' -f $ans, $r.Removes) }
+        if ($r.Left -ne 0) { throw ('con "{0}" no pregunto confirmacion (quedaron {1} respuestas)' -f $ans, $r.Left) }
+        if ($r.Audit -notcontains 'Defender.Exclusions.Undo|Cancelled') { throw ('audit con "{0}": {1}' -f $ans, ($r.Audit -join ' / ')) }
+        if ($r.Text -match 'ok:') { throw ('con "{0}" dijo OK sin hacer nada: {1}' -f $ans, $r.Text) }
+    }
+}
+Test-SmokeFunction 'Bugs158' '#158a [A][19][Q]: contestar S quita una vez; Defender ausente (Skipped) no dice OK' {
+    $r = Invoke-Bug158DefenderQ -Answers @('Q', 's') -RemoveResult $script:B158RemoveOk
+    if ($r.Removes -ne 1) { throw ('con "s" esperaba 1 llamada, hubo {0}' -f $r.Removes) }
+    if ($r.Audit -notcontains 'Defender.Exclusions.Undo|Success') { throw ('audit: {0}' -f ($r.Audit -join ' / ')) }
+    $sk = [PSCustomObject]@{ Success = $true; Skipped = $true; Reason = 'Defender no disponible. Nada que remover.'; Applied = @(); Errors = @() }
+    $r2 = Invoke-Bug158DefenderQ -Answers @('Q', 's') -RemoveResult $sk
+    if ($r2.Text -match 'ok:') { throw ('Skipped y dijo OK: {0}' -f $r2.Text) }
+    if ($r2.Text -notmatch 'Defender no disponible') { throw ('Skipped sin el motivo: {0}' -f $r2.Text) }
+    if ($r2.Audit -notcontains 'Defender.Exclusions.Undo|Info') { throw ('audit Skipped: {0}' -f ($r2.Audit -join ' / ')) }
+}
+
+# (b) DiskHealth: una prediccion de falla SMART marcaba CRIT a TODOS los discos.
+# Handler [7] (Invoke-DiagnosticDiskHealth) con 2 discos sanos y la prediccion en
+# el disco 1. La instancia WMI es el PNPDeviceID de Win32_DiskDrive + '_0' (con
+# otra capitalizacion, como en HW real) y Win32_DiskDrive.Index = PhysicalDisk.DeviceId.
+# Invoke-WithTimeout corre en el proceso: el real abre un runspace sin las sombras.
+function Invoke-Bug158DiskHealth {
+    param([string] $FailInstance)
+    Set-StrictMode -Version Latest
+    $ErrorActionPreference = 'Stop'
+    $script:B158FailInstance = $FailInstance
+    $script:B158DiskData = $null
+    function Write-ActionAudit { param($Action, $Status, $Summary, $Details) if ($Status -eq 'Success') { $script:B158DiskData = $Details } elseif ($Status -ne 'Started') { throw ('audit {0}: {1}' -f $Status, $Summary) } }
+    function Test-IsVirtualMachine { [PSCustomObject]@{ IsVirtual = $false } }
+    function Invoke-WithTimeout {
+        param([scriptblock] $ScriptBlock, [int] $TimeoutSeconds, [object] $Default = $null, [object[]] $ArgumentList = @())
+        [PSCustomObject]@{ Ok = $true; TimedOut = $false; Value = @(& $ScriptBlock @ArgumentList) }
+    }
+    function Get-PhysicalDisk {
+        [CmdletBinding()] param()
+        [PSCustomObject]@{ DeviceId = '0'; FriendlyName = 'Samsung SSD 870'; HealthStatus = 'Healthy'; MediaType = 'SSD'; Size = [uint64]500GB }
+        [PSCustomObject]@{ DeviceId = '1'; FriendlyName = 'WDC WD10EZEX';    HealthStatus = 'Healthy'; MediaType = 'HDD'; Size = [uint64]1000GB }
+    }
+    function Get-StorageReliabilityCounter {
+        [CmdletBinding()] param([Parameter(ValueFromPipeline)] $PhysicalDisk)
+        process { [PSCustomObject]@{ Temperature = 35; Wear = 3; ReadErrorsTotal = 0; WriteErrorsTotal = 0 } }
+    }
+    function Get-CimInstance {
+        [CmdletBinding()] param($Namespace, $ClassName, $Filter)
+        if ($ClassName -eq 'MSStorageDriver_FailurePredictStatus') {
+            return @(
+                [PSCustomObject]@{ InstanceName = 'SCSI\Disk&Ven_Samsung&Prod_SSD_870\4&1a2b3c&0&000000_0'; PredictFailure = $false }
+                [PSCustomObject]@{ InstanceName = $script:B158FailInstance; PredictFailure = $true }
+            )
+        }
+        if ($ClassName -eq 'Win32_DiskDrive') {
+            return @(
+                [PSCustomObject]@{ Index = [uint32]0; PNPDeviceID = 'SCSI\DISK&VEN_SAMSUNG&PROD_SSD_870\4&1A2B3C&0&000000' }
+                [PSCustomObject]@{ Index = [uint32]1; PNPDeviceID = 'SCSI\DISK&VEN_WDC&PROD_WD10EZEX\4&1A2B3C&0&010000' }
+            )
+        }
+        throw ('Get-CimInstance inesperado: {0}' -f $ClassName)
+    }
+    Invoke-DiagnosticDiskHealth -MachineProfile ([PSCustomObject]@{}) *>&1 | Out-Null
+    if ($null -eq $script:B158DiskData) { throw 'el handler no audito Success con los datos' }
+    return $script:B158DiskData
+}
+
+Test-SmokeFunction 'Bugs158' '#158b handler [7]: la prediccion de falla marca CRIT SOLO al disco que la tiene' {
+    $d = Invoke-Bug158DiskHealth -FailInstance 'SCSI\Disk&Ven_WDC&Prod_WD10EZEX\4&1a2b3c&0&010000_0'
+    [object[]] $disks = @($d.Disks)
+    if ($disks.Count -ne 2) { throw ('esperaba 2 discos, hay {0}' -f $disks.Count) }
+    [string] $a0 = $disks[0].Alert; [string] $a1 = $disks[1].Alert
+    if ($a1 -ne 'CRIT') { throw ('el disco que predice falla quedo {0}, no CRIT' -f $a1) }
+    if ($a0 -ne 'OK') { throw ('el disco sano quedo {0} por la prediccion del otro' -f $a0) }
+    if ([int] $d.AlertCount -ne 1) { throw ('AlertCount {0}, esperaba 1' -f $d.AlertCount) }
+}
+Test-SmokeFunction 'Bugs158' '#158b handler [7]: prediccion que no se puede atribuir a un disco -> CRIT a todos (nunca esconderla)' {
+    $d = Invoke-Bug158DiskHealth -FailInstance 'IDE\DiskRaroSinMatch\5&999&0&0_0'
+    [object[]] $disks = @($d.Disks)
+    foreach ($x in $disks) { if ([string] $x.Alert -ne 'CRIT') { throw ('{0} quedo {1}: una prediccion sin dueno no puede bajar a OK' -f $x.Name, $x.Alert) } }
+}
+
+# (c) [A][7] backup de drivers informaba cuantos habia en la lista filtrada, no
+# cuantos exporto. Handler completo: el bloque del job corre en un job REAL (como
+# Start-Job en produccion) con DISM y pnputil sombreados. Fixture: 4 drivers OEM
+# (1 de Microsoft no-Net, fuera del filtro) y Export-WindowsDriver -Online, que
+# exporta TODOS los OEM, devuelve solo 2 (los que exporto de verdad).
+Test-SmokeFunction 'Bugs158' '#158c handler [A][7]: informa lo que Export-WindowsDriver exporto, no el largo de la lista filtrada' {
+    Set-StrictMode -Version Latest
+    $ErrorActionPreference = 'Stop'
+    $script:B158Block = $null
+    $script:B158Dest  = ''
+    $script:B158Audit = [System.Collections.Generic.List[string]]::new()
+    function Invoke-AsyncToolkitJob { param([scriptblock] $ScriptBlock, [string] $JobName, [object[]] $ArgumentList) $script:B158Block = $ScriptBlock; return 'job-falso' }
+    function Invoke-JobWithProgress {
+        param($Jobs, $Activity, $TimeoutSeconds)
+        if ($null -eq $script:B158Block) { throw 'el handler no armo el job' }
+        $j = Start-Job -ScriptBlock {
+            param([string] $Text)
+            Set-StrictMode -Version Latest
+            function Get-WindowsDriver {
+                [CmdletBinding()] param([switch] $Online, [switch] $All)
+                [PSCustomObject]@{ Driver = 'oem1.inf'; ProviderName = 'NVIDIA';    ClassName = 'Display' }
+                [PSCustomObject]@{ Driver = 'oem2.inf'; ProviderName = 'Realtek';   ClassName = 'Net' }
+                [PSCustomObject]@{ Driver = 'oem3.inf'; ProviderName = 'Intel';     ClassName = 'System' }
+                [PSCustomObject]@{ Driver = 'oem4.inf'; ProviderName = 'Microsoft'; ClassName = 'Printer' }
+            }
+            function Export-WindowsDriver {
+                [CmdletBinding()] param([switch] $Online, [string] $Destination)
+                [PSCustomObject]@{ Driver = 'oem1.inf'; OriginalFileName = 'nv_dispi.inf' }
+                [PSCustomObject]@{ Driver = 'oem2.inf'; OriginalFileName = 'rt640x64.inf' }
+            }
+            function pnputil { throw 'no debia caer a pnputil: la exportacion masiva anduvo' }
+            & ([scriptblock]::Create($Text))
+        } -ArgumentList @($script:B158Block.ToString())
+        try {
+            if (-not (Wait-Job $j -Timeout 120)) { throw 'el job no termino' }
+            $d = Receive-Job $j -ErrorAction Stop
+        } finally { Remove-Job $j -Force -ErrorAction SilentlyContinue }
+        if ($null -ne $d -and $d.PSObject.Properties['Destination']) { $script:B158Dest = [string] $d.Destination }
+        return , @($d)
+    }
+    function Write-ActionAudit { param($Action, $Status, $Summary, $Details) $script:B158Audit.Add(('{0}|{1}|{2}' -f $Action, $Status, $Summary)) }
+    try {
+        Invoke-ActionDriverBackup -MachineProfile ([PSCustomObject]@{}) *>&1 | Out-Null
+        [string[]] $au = @($script:B158Audit | Where-Object { $_ -like 'Drivers.Backup|Success|*' })
+        if ($au.Count -ne 1) { throw ('audit: {0}' -f ($script:B158Audit -join ' / ')) }
+        # 2 exportados de 4 OEM (Export-WindowsDriver -Online exporta todos los OEM, no solo los filtrados).
+        if ($au[0] -ne 'Drivers.Backup|Success|2/4 drivers') { throw ('esperaba "2/4 drivers"; el handler informo: {0}' -f $au[0]) }
+    } finally {
+        if ($script:B158Dest -like '*driver_backup*') { Remove-Item -LiteralPath $script:B158Dest -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+# (d) Editor de receta nombrada: "(actual: N/A)" en HVCI, HAGS y USB porque pedia
+# propiedades que esas funciones no devuelven. Handler [2][1] (Invoke-NamedProfileNew)
+# hasta el "Guardar?", que se contesta N (no escribe la receta). Los Get-*Status
+# devuelven la FORMA REAL de cada funcion con valores fijos.
+Test-SmokeFunction 'Bugs158' '#158d handler [2][1]: el editor muestra el estado actual de HVCI, HAGS, USB y Game Mode (no N/A)' {
+    Set-StrictMode -Version Latest
+    $ErrorActionPreference = 'Stop'
+    $script:B158Work  = [System.Collections.Generic.List[string]]::new()
+    $script:B158Audit = [System.Collections.Generic.List[string]]::new()
+    function Read-Host { param([object] $Prompt) if ([string] $Prompt -like '*Confirmar*') { return 'n' }; return '' }
+    function Write-PctkWork { param([AllowEmptyString()][string] $Text) $script:B158Work.Add($Text) }
+    function Write-ActionAudit { param($Action, $Status, $Summary, $Details) $script:B158Audit.Add(('{0}|{1}' -f $Action, $Status)) }
+    function Save-NamedProfile { throw 'no debia guardar: el Guardar? se contesto N' }
+    function Get-InstalledGames { return @() }
+    function Get-NamedProfilePreviewLines { param($Profile, $MachineProfile) return @('preview') }
+    function Get-CoreIsolationStatus {
+        [PSCustomObject]@{ VbsConfigured = $true; VbsRunning = $true; HvciConfigured = $true; HvciRunning = $true; HypervisorPresent = $true
+                           HvciRegistryEnabled = 1; VbsRegistryEnabled = 1; SecurityServicesConfigured = @(2); SecurityServicesRunning = @(2) }
+    }
+    function Get-HagsStatus { [PSCustomObject]@{ Mode = 'Off'; RawValue = 1; RegistryPath = 'HKLM:\x'; RestartPending = $false } }
+    function Get-UsbSelectiveSuspendStatus { [PSCustomObject]@{ AcValueIndex = 1; DcValueIndex = 1; RegistryGlobalDisabled = $null; IsHiddenInGui = $false; SubgroupGuid = 'g'; SettingGuid = 's' } }
+    function Get-GameModeStatus { [PSCustomObject]@{ AutoGameModeEnabled = $true; AllowAutoGameMode = $true; EffectiveState = 'On'; RegistryPath = 'HKCU:\x' } }
+    Invoke-NamedProfileNew -MachineProfile ([PSCustomObject]@{ Tier = 'Mid' }) *>&1 | Out-Null
+    if ($script:B158Audit -notcontains 'Profile.Apply.Named|Cancelled') { throw ('no llego al Guardar? del handler: {0}' -f ($script:B158Audit -join ' / ')) }
+    foreach ($want in @(@('HVCI', 'On'), @('HAGS', 'Off'), @('USB Selective Suspend', 'On'), @('Game Mode', 'On'))) {
+        [string[]] $line = @($script:B158Work | Where-Object { $_ -like ('*{0}*(actual:*' -f $want[0]) })
+        if ($line.Count -ne 1) { throw ('linea de {0}: {1} coincidencias' -f $want[0], $line.Count) }
+        if ($line[0] -notmatch ('\(actual: {0}\)' -f [regex]::Escape($want[1]))) { throw ('{0}: esperaba "(actual: {1})"; got "{2}"' -f $want[0], $want[1], $line[0].Trim()) }
+    }
+}
+
 # ─── #98: lector de eventos del sistema (tests en tests/eventos.ps1) ──────────
 . (Join-Path $PSScriptRoot 'eventos.ps1')
 

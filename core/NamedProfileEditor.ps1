@@ -551,10 +551,23 @@ function New-NamedProfileInteractive {
         if ($null -ne $Value) { $gt | Add-Member -NotePropertyName $Key -NotePropertyValue $Value -Force }
     }
 
-    # Estados actuales (defensivo: si el Get-*Status no esta o falla, 'N/A')
-    function Safe-State([scriptblock]$Get, [string]$Prop) {
-        try { $r = & $Get; if ($null -ne $r -and $r.PSObject.Properties[$Prop]) { [string]$r.$Prop } else { 'N/A' } } catch { 'N/A' }
+    # Estados actuales (defensivo: si el Get-*Status no esta o falla, 'N/A').
+    # #158: $Pick traduce el objeto REAL de cada Get-*Status a On/Off. Antes se
+    # pedia una propiedad por nombre (HvciEnabled / Enabled) que esas funciones no
+    # devuelven, y HVCI/HAGS/USB mostraban N/A siempre. Solo display.
+    function Safe-State([scriptblock]$Get, [scriptblock]$Pick) {
+        try {
+            $r = & $Get
+            if ($null -eq $r) { return 'N/A' }
+            [object] $v = & $Pick $r
+            if ($null -eq $v -or [string]::IsNullOrWhiteSpace([string]$v)) { 'N/A' } else { [string]$v }
+        } catch { 'N/A' }
     }
+    [scriptblock] $pickHvci = { param($s) if ([bool]$s.HvciRunning) { 'On' } else { 'Off' } }
+    [scriptblock] $pickHags = { param($s) [string]$s.Mode }
+    # AcValueIndex: 1 = suspend habilitado, 0 = deshabilitado, $null = setting oculto/sin dato.
+    [scriptblock] $pickUsb  = { param($s) if ($null -eq $s.AcValueIndex) { $null } elseif ([int]$s.AcValueIndex -eq 0) { 'Off' } else { 'On' } }
+    [scriptblock] $pickGm   = { param($s) [string]$s.EffectiveState }
 
     # Defaults HW-smart del preset (si se activo; sino string vacio = sin sugerencia)
     [PSCustomObject] $presetGt = $null
@@ -569,14 +582,14 @@ function New-NamedProfileInteractive {
         return ''
     }
 
-    Add-Tweak 'hvci'                  (Read-OnOffSkip 'HVCI / Memory Integrity (off recomendado gaming; VBS se preserva)' (Safe-State { Get-CoreIsolationStatus } 'HvciEnabled') (Get-PresetDefault 'hvci'))
-    [string] $hagsChoice = Read-OnOffSkip 'HAGS (Hardware-Accelerated GPU Scheduling)' (Safe-State { Get-HagsStatus } 'Enabled') (Get-PresetDefault 'hags')
+    Add-Tweak 'hvci'                  (Read-OnOffSkip 'HVCI / Memory Integrity (off recomendado gaming; VBS se preserva)' (Safe-State { Get-CoreIsolationStatus } $pickHvci) (Get-PresetDefault 'hvci'))
+    [string] $hagsChoice = Read-OnOffSkip 'HAGS (Hardware-Accelerated GPU Scheduling)' (Safe-State { Get-HagsStatus } $pickHags) (Get-PresetDefault 'hags')
     if ($hagsChoice -eq 'off' -and (Test-IsRtx40Plus -MachineProfile $MachineProfile)) {
         Write-PctkWarn '    [!] OJO: GPU RTX 40/50 -> con HAGS off, DLSS Frame Generation NO funciona (se desactiva solo).'
     }
     Add-Tweak 'hags' $hagsChoice
-    Add-Tweak 'usb_selective_suspend' (Read-OnOffSkip 'USB Selective Suspend (off recomendado p/ periféricos gaming)'      (Safe-State { Get-UsbSelectiveSuspendStatus } 'Enabled') (Get-PresetDefault 'usb_selective_suspend'))
-    Add-Tweak 'game_mode'             (Read-OnOffSkip 'Game Mode'                                                          (Safe-State { Get-GameModeStatus } 'EffectiveState')     (Get-PresetDefault 'game_mode'))
+    Add-Tweak 'usb_selective_suspend' (Read-OnOffSkip 'USB Selective Suspend (off recomendado p/ periféricos gaming)'      (Safe-State { Get-UsbSelectiveSuspendStatus } $pickUsb) (Get-PresetDefault 'usb_selective_suspend'))
+    Add-Tweak 'game_mode'             (Read-OnOffSkip 'Game Mode'                                                          (Safe-State { Get-GameModeStatus } $pickGm)     (Get-PresetDefault 'game_mode'))
 
     # .wslconfig
     Write-Host ''

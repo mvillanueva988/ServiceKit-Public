@@ -124,10 +124,15 @@ function Get-DiskHealth {
 
     # ── Predicción de falla SMART (señal canónica, best-effort) ───────────────
     # MSStorageDriver_FailurePredictStatus.PredictFailure = $true ⇒ backup ya.
-    # Puede tirar "Not supported" según driver/firmware → try/catch. v1 lo trata
-    # como flag global (el mapeo InstanceName→disco es frágil; mejora futura).
+    # Puede tirar "Not supported" según driver/firmware → try/catch.
+    # #158: la predicción es POR DISCO (antes un disco que predecía falla marcaba
+    # CRIT a todos). InstanceName es el PNPDeviceID de Win32_DiskDrive + '_N' y
+    # Win32_DiskDrive.Index = PhysicalDisk.DeviceId. Si una predicción no se puede
+    # atribuir a un disco, cae al flag global: nunca se esconde una predicción.
     [bool] $predictFailAny = $false
+    [bool] $predictFailUnmapped = $false
     [System.Collections.Generic.List[string]] $predictFailInstances = [System.Collections.Generic.List[string]]::new()
+    [System.Collections.Generic.HashSet[string]] $predictFailDeviceIds = [System.Collections.Generic.HashSet[string]]::new()
     if (-not $isVM) {
         try {
             $fp = Get-CimInstance -Namespace 'root\wmi' -ClassName 'MSStorageDriver_FailurePredictStatus' -ErrorAction Stop
@@ -135,10 +140,25 @@ function Get-DiskHealth {
                 if ($null -ne $inst.PSObject.Properties['PredictFailure'] -and [bool] $inst.PredictFailure) {
                     $predictFailAny = $true
                     if ($null -ne $inst.PSObject.Properties['InstanceName']) { $predictFailInstances.Add([string] $inst.InstanceName) }
+                    else { $predictFailUnmapped = $true }
                 }
             }
         }
         catch { }  # "Not supported" / sin permisos → simplemente no hay señal
+
+        if ($predictFailInstances.Count -gt 0) {
+            # Solo se lee Win32_DiskDrive si hay una predicción: costo cero en el caso normal.
+            [object[]] $diskDrives = @()
+            try { $diskDrives = @(Get-CimInstance -ClassName 'Win32_DiskDrive' -ErrorAction Stop) } catch { }
+            foreach ($instName in $predictFailInstances) {
+                [string] $pnp = $instName -replace '_\d+$', ''
+                [object[]] $hit = @($diskDrives | Where-Object {
+                    $null -ne $_.PSObject.Properties['PNPDeviceID'] -and [string] $_.PNPDeviceID -ieq $pnp -and $null -ne $_.PSObject.Properties['Index']
+                })
+                if ($hit.Count -ge 1) { [void] $predictFailDeviceIds.Add([string] $hit[0].Index) }
+                else { $predictFailUnmapped = $true }
+            }
+        }
     }
 
     # ── Discos físicos ────────────────────────────────────────────────────────
@@ -185,8 +205,10 @@ function Get-DiskHealth {
 
         # ── Evaluación de umbrales (delega en la función pura testeable) ──────
         [bool] $smartMissing = ($isVM -or ($null -eq $wearPct -and $null -eq $tempC -and $null -eq $readErr -and $null -eq $writeErr))
+        [bool] $diskPredictFail = $predictFailUnmapped -or (
+            $null -ne $physDisk.PSObject.Properties['DeviceId'] -and $predictFailDeviceIds.Contains([string] $physDisk.DeviceId))
         $eval = Get-DiskAlertLevel -HealthStatus $health -WearPct $wearPct -TempC $tempC `
-            -ReadErrors $readErr -WriteErrors $writeErr -PredictFail $predictFailAny -SmartMissing $smartMissing -SmartTimedOut $smartTimedOut
+            -ReadErrors $readErr -WriteErrors $writeErr -PredictFail $diskPredictFail -SmartMissing $smartMissing -SmartTimedOut $smartTimedOut
 
         $diskList.Add([PSCustomObject]@{
             Name         = [string] $physDisk.FriendlyName
