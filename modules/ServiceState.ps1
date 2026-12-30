@@ -210,6 +210,106 @@ function Test-ServiceStateStale {
     return ([string]$state.hostname -ne $env:COMPUTERNAME)
 }
 
+function Get-ServiceStateOtherDay {
+    <#
+    .SYNOPSIS
+        El service abierto de ESTA PC, si se abrio otro dia (fecha local):
+        @{ Days; OpenedAt; OpenedDate; PreTaken }. $null si es de hoy, si no
+        hay, si es de otra PC o si opened_at falta o no se puede leer.
+    #>
+    [CmdletBinding()]
+    param(
+        [string] $OutputRootOverride = ''
+    )
+
+    $state = Get-ServiceState -OutputRootOverride $OutputRootOverride
+    if ($null -eq $state) { return $null }
+    if ($null -eq $state.PSObject.Properties['hostname'] -or [string]$state.hostname -ne $env:COMPUTERNAME) { return $null }
+    if ($null -ne $state.PSObject.Properties['open'] -and -not [bool]$state.open) { return $null }
+    if ($null -eq $state.PSObject.Properties['opened_at']) { return $null }
+
+    [string] $openedAt = [string]$state.opened_at
+    $dto = [System.DateTimeOffset]::MinValue
+    if (-not [System.DateTimeOffset]::TryParse($openedAt, [System.Globalization.CultureInfo]::InvariantCulture,
+            [System.Globalization.DateTimeStyles]::None, [ref]$dto)) { return $null }
+
+    [datetime] $dia = $dto.LocalDateTime.Date
+    [int] $dias = ((Get-Date).Date - $dia).Days
+    if ($dias -lt 1) { return $null }
+
+    [bool] $pre = $false
+    if ($null -ne $state.PSObject.Properties['pre_taken_at']) {
+        [string] $p = [string]$state.pre_taken_at
+        $pre = (-not [string]::IsNullOrWhiteSpace($p) -and $p -ne 'null')
+    }
+    return [PSCustomObject]@{ Days = $dias; OpenedAt = $openedAt; OpenedDate = $dia; PreTaken = $pre }
+}
+
+function Resolve-ServiceStateOtherDay {
+    <#
+    .SYNOPSIS
+        #166: si quedo abierto un service de otro dia, pregunta si se sigue o se
+        empieza uno nuevo. Lo llama Show-MainMenu una vez por arranque.
+
+        POR QUE: una visita que termina sin el [L] deja el service abierto, y en
+        la misma PC meses despues el guiado mostraba como hechos los pasos de
+        aquella vez, con la fecha vieja.
+
+        "Nuevo" solo cierra el estado (con su renglon en closed-runs.log): no
+        borra snapshots, audit ni paquetes. Sin consola interactiva no pregunta
+        ni cambia nada. Nunca tira.
+    #>
+    [CmdletBinding()]
+    param(
+        [string] $OutputRootOverride = ''
+    )
+
+    try {
+        if (-not (Test-PctkInteractiveConsole)) { return }
+        $svc = Get-ServiceStateOtherDay -OutputRootOverride $OutputRootOverride
+        if ($null -eq $svc) { return }
+
+        # Hasta 7 dias lo mas probable es un equipo que quedo en el taller.
+        [string] $porDefecto = 'N'
+        [string] $queHaceEnter = 'empezar uno nuevo'
+        if ($svc.Days -le 7) { $porDefecto = 'S'; $queHaceEnter = 'seguir ese service' }
+
+        [string] $unidad = 'dias'
+        if ($svc.Days -eq 1) { $unidad = 'dia' }
+        [string] $fecha = $svc.OpenedDate.ToString('dd/MM/yyyy', [System.Globalization.CultureInfo]::InvariantCulture)
+        [string] $pre = 'no se tomo'
+        if ($svc.PreTaken) { $pre = 'tomado' }
+
+        Write-Host ''
+        Write-PctkWarn ('  Quedo un service sin cerrar en esta PC, del {0} (hace {1} {2}).' -f $fecha, $svc.Days, $unidad)
+        Write-PctkHint ('  PRE: {0}.' -f $pre)
+        Write-PctkHint '  [S] Seguir ese service'
+        Write-PctkHint '  [N] Empezar uno nuevo (lo de aquella visita queda guardado en la PC)'
+
+        [string] $eleccion = ''
+        for ([int] $intento = 1; $intento -le 2; $intento++) {
+            [string] $ans = ([string](Read-Host ('  S o N (Enter = {0})' -f $queHaceEnter))).Trim().ToUpperInvariant()
+            if ($ans -eq '') { break }
+            if ($ans -eq 'S' -or $ans -eq 'N') { $eleccion = $ans; break }
+            if ($intento -eq 1) { Write-PctkWarn '  No entendi: S = seguir, N = nuevo.' }
+        }
+        if ($eleccion -eq '') { $eleccion = $porDefecto }
+
+        [string] $nombre = 'seguir'
+        if ($eleccion -eq 'N') {
+            $nombre = 'nuevo'
+            Close-ServiceState -OutputRootOverride $OutputRootOverride
+        }
+        if (Get-Command -Name 'Write-ActionAudit' -CommandType Function -ErrorAction SilentlyContinue) {
+            Write-ActionAudit -Action 'Service.OtroDia' -Status 'Success' `
+                -Summary ('{0}: service abierto el {1}' -f $nombre, $svc.OpenedAt) `
+                -Details ([PSCustomObject]@{ opened_at = $svc.OpenedAt; dias = $svc.Days; eleccion = $nombre })
+        }
+    } catch {
+        Write-PctkWarn ('  [!] No se pudo revisar el service anterior: {0}' -f $_.Exception.Message)
+    }
+}
+
 function Close-ServiceState {
     <#
     .SYNOPSIS

@@ -535,6 +535,11 @@ function Show-MainMenu {
         }
     }
 
+    # #166: antes del primer menu y fuera del loop: una sola vez por arranque.
+    if (Get-Command -Name 'Resolve-ServiceStateOtherDay' -CommandType Function -ErrorAction SilentlyContinue) {
+        Resolve-ServiceStateOtherDay
+    }
+
     do {
         [string] $choice = Read-PctkMenuChoice -Rows $rows -RenderHeader $renderHeader
 

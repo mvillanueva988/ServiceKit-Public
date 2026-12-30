@@ -6541,7 +6541,7 @@ Test-SmokeFunction 'ServiceState' '#166: hace 60 dias + Enter = nuevo; el PRE ab
         function Write-ActionAudit { param($Action, $Status, $Summary, $Details) }
         function Write-Host { }
         function Start-TelemetryJob { param($Phase) return $null }
-        function Invoke-JobWithProgress { param($Jobs, $Activity, $TimeoutSeconds) return @([PSCustomObject]@{ FileName = 'x.json'; FilePath = 'x' }) }
+        function Invoke-JobWithProgress { param($Jobs, $Activity, $TimeoutSeconds) return ,@([PSCustomObject]@{ FileName = 'x.json'; FilePath = 'x' }) }
         Invoke-DiagnosticSnapshot -Phase Pre -MachineProfile (New-SmokeMenuFixture).Profile
         $svc = Get-ServiceGuiadoService
         if ($null -eq $svc -or -not $svc.OpenedAt.StartsWith((Get-Date).ToString('yyyy-MM-dd'))) { throw 'el PRE no abrio un service con fecha de hoy' }
