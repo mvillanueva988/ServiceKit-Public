@@ -74,7 +74,7 @@ function Get-MainMenuSpec {
         # [L] = cerrar service (POST auto + meta.json + ZIP) y ofrecer desinstalar.
         # Puede terminar en desinstalacion: por eso TerminaSiTrue, igual que el [U].
         @{ Tipo = 'Opcion'; Tecla = 'L'; Texto = 'Cerrar service y llevarse el paquete'; Aclaracion = 'POST + ZIP'; Color = $null; Salida = 'TerminaSiTrue'
-           Accion = { param($MachineProfile) Invoke-ServiceClose } }
+           Accion = { param($MachineProfile) Invoke-ServiceClose -MachineProfile $MachineProfile } }
         @{ Tipo = 'Opcion'; Tecla = 'X'; Texto = 'Salir'; Aclaracion = $null; Color = $null; Salida = 'Termina'
            Accion = { param($MachineProfile) Write-PctkWork '  Saliendo de PCTk v2...' } }
         @{ Tipo = 'Opcion'; Tecla = 'U'; Texto = 'Desinstalar PCTk de esta PC (borra todo)'; Aclaracion = $null; Color = 'DarkRed'; Salida = 'TerminaSiTrue'
@@ -237,7 +237,7 @@ function Get-ServiceGuiadoSpec {
         @{ Paso = 9; Texto = 'Medir FPS en CS2'; Aclaracion = 'si es gamer'; Salida = 'Vuelve'
            Accion = { param($MachineProfile) Invoke-FpsMeasurement -MachineProfile $MachineProfile } }
         @{ Paso = 10; Texto = 'Cerrar service y llevarse el paquete'; Aclaracion = $null; Salida = 'TerminaSiTrue'
-           Accion = { param($MachineProfile) Invoke-ServiceClose } }
+           Accion = { param($MachineProfile) Invoke-ServiceClose -MachineProfile $MachineProfile } }
     )
     return [PSCustomObject]@{ AnchoTexto = 33; Pasos = $pasos }
 }

@@ -370,7 +370,10 @@ function Invoke-ServiceClose {
     #>
     [CmdletBinding()]
     [OutputType([bool])]
-    param()
+    param(
+        # #160 T1: el perfil de la maquina viaja en los datos del paquete.
+        [Parameter()] [object] $MachineProfile = $null
+    )
 
     # ── Backlog #41: reintentar la subida SIN armar otro paquete ──────────────
     #
@@ -433,7 +436,7 @@ function Invoke-ServiceClose {
 
     $result = $null
     if (Get-Command -Name 'Invoke-CloseService' -CommandType Function -ErrorAction SilentlyContinue) {
-        $result = Invoke-CloseService
+        $result = Invoke-CloseService -MachineProfile $MachineProfile
     } else {
         $result = Invoke-ExportClientLogs
     }
