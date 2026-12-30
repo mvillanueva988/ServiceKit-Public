@@ -190,6 +190,37 @@ function ConvertTo-DiskMediaTypeLabel {
     }
 }
 
+# ─── Get-PctkMachineIds (#160 T1) ─────────────────────────────────────────────
+function Get-PctkMachineIds {
+    <#
+    .SYNOPSIS
+        Los dos ids con los que el CRM reconoce una PC: el de la placa y el de la
+        instalacion de Windows. Tal cual vienen (los genericos los descarta el CRM);
+        cadena vacia si no se pueden leer. Nunca tira.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter()] [hashtable] $Timings
+    )
+
+    [string] $boardUuid = ''
+    [string] $machineGuid = ''
+    [System.Diagnostics.Stopwatch] $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    try {
+        $prod = Get-CimInstance -ClassName Win32_ComputerSystemProduct -OperationTimeoutSec 2 -ErrorAction Stop |
+            Select-Object -First 1
+        $boardUuid = [string] (_BatteryProp -Instance $prod -Name 'UUID')
+        if ($null -ne $Timings) { $Timings['Win32_ComputerSystemProduct'] = [int] $sw.ElapsedMilliseconds }
+    } catch {
+        if ($null -ne $Timings) { $Timings['Win32_ComputerSystemProduct'] = 'timeout' }
+    }
+    try {
+        $machineGuid = [string] (Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Cryptography' -Name 'MachineGuid' -ErrorAction Stop).MachineGuid
+    } catch { $machineGuid = '' }
+
+    return [PSCustomObject]@{ BoardUuid = $boardUuid; MachineGuid = $machineGuid }
+}
+
 # ─── Get-BatteryHealth ────────────────────────────────────────────────────────
 # Helpers internos (T-N1): DEBEN vivir en Telemetry.ps1 porque el runspace del
 # job de telemetría solo dot-sourcea este archivo. NO mover a ToolkitSupport.
@@ -1520,6 +1551,10 @@ function Get-SystemSnapshot {
                 [object] $health = Get-BatteryHealth -TimeoutSeconds 2
                 $qt['BatteryHealth'] = [int] $sw.ElapsedMilliseconds
 
+                # #160 T1: los mWh que ya se leian y se descartaban. Sin dato, $null.
+                $designMwh = _BatteryProp -Instance $health -Name 'DesignedMwh'
+                $fullMwh   = _BatteryProp -Instance $health -Name 'FullChargedMwh'
+
                 $battery = [PSCustomObject]@{
                     ChargePercent = [int] $bat.EstimatedChargeRemaining
                     HealthPercent = $(if ($null -ne $health) { $health.Percent }    else { $null })
@@ -1529,6 +1564,8 @@ function Get-SystemSnapshot {
                         1 { 'Discharging' }  2 { 'AC' }  3 { 'FullyCharged' }
                         4 { 'Low' }          5 { 'Critical' }  default { 'Unknown' }
                     })
+                    DesignCapacityMwh     = $(if ([int] $designMwh -gt 0) { [int] $designMwh } else { $null })
+                    FullChargeCapacityMwh = $(if ([int] $fullMwh -gt 0)   { [int] $fullMwh }   else { $null })
                 }
             }
         } catch { $qt['Win32_Battery'] = 'timeout' }
@@ -1869,6 +1906,9 @@ function Get-SystemSnapshot {
     } catch { $windowsFacts = $null }
     $qt['windows'] = [int] $sw.ElapsedMilliseconds
 
+    # ── #160 T1: identidad para el CRM ───────────────────────────────────────
+    $machineIds = Get-PctkMachineIds -Timings $qt
+
     # ── Retorno garantizado (§3c: partial-snapshot invariant) ─────────────────
     # T-N2: shape invariante — NUNCA renombrar ni remover campos existentes.
     # Campos nuevos agregados al final.
@@ -1919,6 +1959,9 @@ function Get-SystemSnapshot {
         Windows           = $windowsFacts
         # ── #155: registro de Integridad de memoria (al final: shape invariante)
         HvciRegistry      = $hvciRegistry
+        # ── #160 T1: version del formato e ids de la maquina (al final) ──────
+        SchemaVersion     = [int] 2
+        MachineIds        = $machineIds
     }
 }
 
@@ -2077,6 +2120,61 @@ function Test-SnapshotNewer {
     return ($when[0] -gt $when[1])
 }
 
+# ─── Get-SnapshotPair ─────────────────────────────────────────────────────────
+function Get-SnapshotPair {
+    <#
+    .SYNOPSIS
+        El PRE y el POST mas recientes (o los indicados), ya leidos. La regla es una
+        sola: la usan Compare-Snapshot y el sobre de datos (#160 T1).
+        El que no existe queda en ''/$null. PostAnterior = el POST es de un service
+        anterior al PRE (con las dos rutas explicitas decide el que llama).
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter()] [string] $PrePath,
+        [Parameter()] [string] $PostPath
+    )
+
+    [string] $snapshotsDir = Join-Path (Split-Path (Split-Path $script:TelemetryModulePath -Parent) -Parent) 'output\snapshots'
+    [bool] $explicit = $PSBoundParameters.ContainsKey('PrePath') -and $PSBoundParameters.ContainsKey('PostPath')
+
+    if (-not $PSBoundParameters.ContainsKey('PrePath')) {
+        [object[]] $preFiles = @(
+            Get-ChildItem -Path $snapshotsDir -Filter '*_pre.json' -ErrorAction SilentlyContinue |
+                Sort-Object LastWriteTime -Descending
+        )
+        if ($preFiles.Count -gt 0) { $PrePath = $preFiles[0].FullName }
+    }
+
+    if (-not $PSBoundParameters.ContainsKey('PostPath')) {
+        [object[]] $postFiles = @(
+            Get-ChildItem -Path $snapshotsDir -Filter '*_post.json' -ErrorAction SilentlyContinue |
+                Sort-Object LastWriteTime -Descending
+        )
+        if ($postFiles.Count -gt 0) { $PostPath = $postFiles[0].FullName }
+    }
+
+    $pre = $null
+    $post = $null
+    if (-not [string]::IsNullOrEmpty($PrePath))  { $pre  = Get-Content $PrePath  -Raw | ConvertFrom-Json }
+    if (-not [string]::IsNullOrEmpty($PostPath)) { $post = Get-Content $PostPath -Raw | ConvertFrom-Json }
+
+    # #160 T0: la PC conserva el historial; un POST de otra visita no es el "despues"
+    # de este PRE.
+    [bool] $older = $false
+    if (-not $explicit -and $null -ne $pre -and $null -ne $post) {
+        $older = Test-SnapshotNewer -SnapshotA $pre -PathA $PrePath -SnapshotB $post -PathB $PostPath
+    }
+
+    return [PSCustomObject]@{
+        PrePath      = [string] $PrePath
+        Pre          = $pre
+        PostPath     = [string] $PostPath
+        Post         = $post
+        PostAnterior = [bool] $older
+    }
+}
+
 # ─── Compare-Snapshot ─────────────────────────────────────────────────────────
 function Compare-Snapshot {
     <#
@@ -2090,37 +2188,19 @@ function Compare-Snapshot {
         [Parameter()] [string] $PostPath
     )
 
-    [string] $snapshotsDir = Join-Path (Split-Path (Split-Path $script:TelemetryModulePath -Parent) -Parent) 'output\snapshots'
-
-    if (-not $PSBoundParameters.ContainsKey('PrePath')) {
-        [object[]] $preFiles = @(
-            Get-ChildItem -Path $snapshotsDir -Filter '*_pre.json' -ErrorAction SilentlyContinue |
-                Sort-Object LastWriteTime -Descending
-        )
-        if ($preFiles.Count -eq 0) {
-            throw 'No se encontro snapshot PRE. Usa la opcion [3] antes del service.'
-        }
-        $PrePath = $preFiles[0].FullName
+    $pair = Get-SnapshotPair @PSBoundParameters
+    if ([string]::IsNullOrEmpty($pair.PrePath)) {
+        throw 'No se encontro snapshot PRE. Usa la opcion [3] antes del service.'
     }
-
-    if (-not $PSBoundParameters.ContainsKey('PostPath')) {
-        [object[]] $postFiles = @(
-            Get-ChildItem -Path $snapshotsDir -Filter '*_post.json' -ErrorAction SilentlyContinue |
-                Sort-Object LastWriteTime -Descending
-        )
-        if ($postFiles.Count -eq 0) {
-            throw 'No se encontro snapshot POST. Usa la opcion [4] despues del service.'
-        }
-        $PostPath = $postFiles[0].FullName
+    if ([string]::IsNullOrEmpty($pair.PostPath)) {
+        throw 'No se encontro snapshot POST. Usa la opcion [4] despues del service.'
     }
+    $PrePath  = $pair.PrePath
+    $PostPath = $pair.PostPath
+    [PSCustomObject] $pre  = $pair.Pre
+    [PSCustomObject] $post = $pair.Post
 
-    [PSCustomObject] $pre  = Get-Content $PrePath  -Raw | ConvertFrom-Json
-    [PSCustomObject] $post = Get-Content $PostPath -Raw | ConvertFrom-Json
-
-    # #160 T0: la PC conserva el historial; un POST de otra visita no es el "despues"
-    # de este PRE. Con las dos rutas explicitas decide el que llama.
-    if (-not ($PSBoundParameters.ContainsKey('PrePath') -and $PSBoundParameters.ContainsKey('PostPath')) -and
-        (Test-SnapshotNewer -SnapshotA $pre -PathA $PrePath -SnapshotB $post -PathB $PostPath)) {
+    if ($pair.PostAnterior) {
         [string] $postWhen = [string] (_BatteryProp -Instance $post -Name 'Timestamp')
         if ([string]::IsNullOrWhiteSpace($postWhen)) {
             $postWhen = (Get-Item -LiteralPath $PostPath).LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss', [System.Globalization.CultureInfo]::InvariantCulture)
