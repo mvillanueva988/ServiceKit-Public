@@ -10046,6 +10046,26 @@ Test-SmokeFunction 'DatosService' '#165 401 con llave guardada: pide otra y la b
         if ($r.Cfg.Token -ne 'BUENO') { throw 'la buena no reemplazo a la mala' }
     }
 }
+Test-SmokeFunction 'DatosService' 'T1 el [L] del menu y el paso 10 del guiado llevan el perfil hasta el cierre' {
+    # Si se pierde en el camino, el sobre sale con perfil null y nadie se entera.
+    $script:t1PerfilVisto = $null
+    function Get-BundlePendienteDeSubir { param([string] $OutputRootOverride = '') return $null }
+    function Invoke-CloseService { param([object] $MachineProfile = $null) $script:t1PerfilVisto = $MachineProfile; throw 't1-corte' }
+    function Read-Host { param([string] $Prompt) return '' }
+    function Write-Host { }
+    function Write-ActionAudit { param($Action, $Status, $Summary, $Details) }
+    [PSCustomObject] $perfil = (New-SmokeMenuFixture).Profile
+    [object[]] $paso10 = @((Get-ServiceGuiadoSpec).Pasos | Where-Object { $_.Paso -eq 10 })
+    foreach ($via in @('menu', 'guiado')) {
+        $script:t1PerfilVisto = $null
+        try {
+            if ($via -eq 'menu') { $null = Invoke-MainMenuDispatch -Choice 'L' -MachineProfile $perfil -PassThru }
+            else { $null = & $paso10[0].Accion $perfil }
+        } catch { if ($_.Exception.Message -ne 't1-corte') { throw } }
+        if (-not [object]::ReferenceEquals($script:t1PerfilVisto, $perfil)) { throw ('por {0}, el perfil no llego a Invoke-CloseService' -f $via) }
+    }
+}
+
 Test-SmokeFunction 'DatosService' '#165 sin poder saberlo (sin red) el codigo se guarda' {
     Invoke-T1 { param($root)
         [string] $zip = Join-Path $root 'zip\pc-t1_cierre_1.zip'
