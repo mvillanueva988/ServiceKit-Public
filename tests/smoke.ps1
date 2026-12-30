@@ -6429,6 +6429,246 @@ Test-SmokeFunction 'ServiceState' 'Close-ServiceState: borra current-run.json (D
     }
 }
 
+# ─── #166: un service sin cerrar de otro dia no se retoma solo ────────────────
+# Todo entra por Show-MainMenu (o por Save-PreUninstallArtifacts para el [U]) con
+# una raiz temporal propia: Get-ServiceStatePath sombreada, nada toca output\.
+function New-Smoke166Env {
+    # Raiz temporal con un snapshot adentro. $AbiertoEl = '' -> sin service.
+    param([string] $AbiertoEl = '', [string] $HostName = $env:COMPUTERNAME, [string] $PreEl = '')
+    [string] $root = Join-Path $env:TEMP ('pctk-166-' + [System.Guid]::NewGuid().ToString('N'))
+    foreach ($d in @('output\state', 'output\snapshots', 'output\audit', 'dest')) {
+        $null = New-Item -ItemType Directory -Path (Join-Path $root $d) -Force
+    }
+    Set-Content -LiteralPath (Join-Path $root 'output\snapshots\viejo-pre.json') -Value '{"Phase":"pre"}' -Encoding ASCII
+    [string] $state = Join-Path $root 'output\state\current-run.json'
+    if ($AbiertoEl -ne '') {
+        [string] $pre = 'null'
+        if ($PreEl -ne '') { $pre = '"' + $PreEl + '"' }
+        Set-Content -LiteralPath $state -Encoding UTF8 -Value ('{{"schema_version":"1.0","hostname":"{0}","opened_at":"{1}","pre_taken_at":{2},"open":true}}' -f $HostName, $AbiertoEl, $pre)
+    }
+    return [PSCustomObject]@{ Root = $root; State = $state; Log = (Join-Path $root 'output\state\closed-runs.log') }
+}
+
+function Get-Smoke166Fecha {
+    # ISO como la escribe Open-ServiceState, $Dias atras a las 10:00.
+    param([int] $Dias)
+    return (Get-Date).Date.AddDays(-$Dias).AddHours(10).ToString('yyyy-MM-ddTHH:mm:sszzz')
+}
+
+function Invoke-Smoke166Run {
+    # Show-MainMenu REAL. El lector del menu dibuja el header en cada vuelta y
+    # devuelve '' (redibujar) hasta agotar $Redibujos; despues 'X'. Read-Host solo
+    # lo puede llamar la pregunta del service: responde de la cola ('' si se acaba).
+    param([object] $Env, [string[]] $Answers = @(), [int] $Redibujos = 1, [bool] $Interactive = $true, [datetime] $Ahora = [datetime]::MinValue)
+    $fx = New-SmokeMenuFixture
+    $smk166 = @{
+        Path = $Env.State; Cola = [System.Collections.Generic.Queue[string]]::new(); Interactive = $Interactive
+        Prompts = [System.Collections.Generic.List[string]]::new(); Out = [System.Collections.Generic.List[string]]::new()
+        Audit = [System.Collections.Generic.List[object]]::new(); Vueltas = 0; Redibujos = $Redibujos; Ahora = $Ahora
+        AntesDelMenu = -1
+    }
+    foreach ($a in $Answers) { $smk166.Cola.Enqueue($a) }
+    function Get-ServiceStatePath { param([string] $OutputRootOverride = '') return $smk166.Path }
+    function Test-PctkInteractiveConsole { return $smk166.Interactive }
+    function Read-Host {
+        param([Parameter(Position = 0)] $Prompt)
+        $smk166.Prompts.Add([string]$Prompt)
+        if ($smk166.Cola.Count -eq 0) { return '' }
+        return $smk166.Cola.Dequeue()
+    }
+    function Read-PctkMenuChoice {
+        param($Rows, $RenderHeader)
+        if ($smk166.AntesDelMenu -lt 0) { $smk166.AntesDelMenu = $smk166.Prompts.Count }
+        $null = & $RenderHeader
+        $smk166.Vueltas++
+        if ($smk166.Vueltas -lt $smk166.Redibujos) { return '' }
+        if ($smk166.Vueltas -gt $smk166.Redibujos) { throw 'smoke166: el menu no salio con la X' }
+        return 'X'
+    }
+    function Write-Host { param([Parameter(Position = 0)] $Object = '', $ForegroundColor, $BackgroundColor, [switch] $NoNewline) $smk166.Out.Add([string]$Object) }
+    function Clear-Host { }
+    function Show-MachineBanner { param($MachineProfile, [switch] $PreAviso) }
+    function Write-ActionAudit { param($Action, $Status, $Summary, $Details) $smk166.Audit.Add([PSCustomObject]@{ Action = $Action; Status = $Status; Summary = $Summary; Details = $Details }) }
+    if ($Ahora -ne [datetime]::MinValue) { function Get-Date { return $smk166.Ahora } }
+
+    [string] $r = [string] (Show-MainMenu -MachineProfile $fx.Profile)
+    if ($r -ne 'X') { throw ("Show-MainMenu no salio por la X; devolvio '{0}'" -f $r) }
+    return [PSCustomObject]@{
+        Prompts = [string[]] $smk166.Prompts.ToArray(); Out = ($smk166.Out -join "`n"); Vueltas = $smk166.Vueltas
+        AntesDelMenu = $smk166.AntesDelMenu; Audit = [object[]] $smk166.Audit.ToArray()
+    }
+}
+
+function Assert-Smoke166Sigue {
+    param([object] $Env, [string] $Antes, [string] $Caso)
+    if (-not (Test-Path -LiteralPath $Env.State)) { throw ('{0}: cerro el service y tenia que seguir' -f $Caso) }
+    if ((Get-Content -LiteralPath $Env.State -Raw) -cne $Antes) { throw ('{0}: cambio el estado del service que se seguia' -f $Caso) }
+    if (Test-Path -LiteralPath $Env.Log) { throw ('{0}: anoto un cierre que no hubo' -f $Caso) }
+}
+
+function Assert-Smoke166Nuevo {
+    param([object] $Env, [string] $Abierto, [string] $Caso)
+    if (Test-Path -LiteralPath $Env.State) { throw ('{0}: el service viejo sigue abierto' -f $Caso) }
+    if (-not (Test-Path -LiteralPath $Env.Log)) { throw ('{0}: no quedo renglon en closed-runs.log' -f $Caso) }
+    [object[]] $lineas = @(Get-Content -LiteralPath $Env.Log)
+    if ($lineas.Count -ne 1 -or ([string]$lineas[0]) -notmatch [regex]::Escape($Abierto)) { throw ('{0}: closed-runs.log: {1}' -f $Caso, ($lineas -join ' / ')) }
+    [string] $snap = Join-Path $Env.Root 'output\snapshots\viejo-pre.json'
+    if (-not (Test-Path -LiteralPath $snap) -or (Get-Content -LiteralPath $snap -Raw) -notmatch '"pre"') { throw ('{0}: toco los snapshots' -f $Caso) }
+}
+
+Test-SmokeFunction 'ServiceState' '#166: hace 60 dias + Enter = nuevo; el PRE abre uno de hoy y el guiado arranca limpio' {
+    [string] $viejo = Get-Smoke166Fecha -Dias 60
+    $e = New-Smoke166Env -AbiertoEl $viejo -PreEl $viejo
+    try {
+        function Get-ServiceStatePath { param([string] $OutputRootOverride = '') return $e.State }
+        $script:PctkGuiadoMem = $null
+        Save-ServiceGuiadoFile -Service (Get-ServiceGuiadoService) -Estado @{ '2' = 'hecho'; '3' = 'hecho' }
+        if ((Resolve-ServiceGuiadoEstado -Service (Get-ServiceGuiadoService)).Count -ne 2) { throw 'fixture: los pasos viejos no se leen' }
+        $script:PctkGuiadoMem = $null
+
+        $run = Invoke-Smoke166Run -Env $e
+        if ($run.Prompts.Count -ne 1) { throw ('esperaba 1 pregunta; hubo {0}' -f $run.Prompts.Count) }
+        if ($run.AntesDelMenu -ne 1) { throw 'la pregunta no salio antes del primer menu' }
+        [string] $fecha = (Get-Date).AddDays(-60).ToString('dd/MM/yyyy', [System.Globalization.CultureInfo]::InvariantCulture)
+        foreach ($t in @($fecha, 'hace 60 dias', 'PRE: tomado', 'queda guardado', 'Enter = empezar uno nuevo')) {
+            if (($run.Out + "`n" + $run.Prompts[0]) -notmatch [regex]::Escape($t)) { throw ("la pregunta no dice '{0}': {1}" -f $t, $run.Out) }
+        }
+        Assert-Smoke166Nuevo -Env $e -Abierto $viejo -Caso '60 dias + Enter'
+        [object[]] $au = @($run.Audit | Where-Object { $_.Action -eq 'Service.OtroDia' })
+        if ($au.Count -ne 1 -or $au[0].Summary -notmatch 'nuevo' -or $au[0].Summary -notmatch [regex]::Escape($viejo)) { throw 'falta la entrada de audit con la fecha vieja y la eleccion' }
+
+        # El PRE siguiente, por su handler.
+        function Write-ActionAudit { param($Action, $Status, $Summary, $Details) }
+        function Write-Host { }
+        function Start-TelemetryJob { param($Phase) return $null }
+        function Invoke-JobWithProgress { param($Jobs, $Activity, $TimeoutSeconds) return ,@([PSCustomObject]@{ FileName = 'x.json'; FilePath = 'x' }) }
+        Invoke-DiagnosticSnapshot -Phase Pre -MachineProfile (New-SmokeMenuFixture).Profile
+        $svc = Get-ServiceGuiadoService
+        if ($null -eq $svc -or -not $svc.OpenedAt.StartsWith((Get-Date).ToString('yyyy-MM-dd'))) { throw 'el PRE no abrio un service con fecha de hoy' }
+        $pasos = Resolve-ServiceGuiadoEstado -Service $svc
+        if ($pasos.Count -ne 0) { throw ('el guiado arrastro {0} pasos de la visita vieja' -f $pasos.Count) }
+    } finally {
+        $script:PctkGuiadoMem = $null
+        Remove-Item -LiteralPath $e.Root -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+Test-SmokeFunction 'ServiceState' '#166: hace 2 dias + Enter = seguir; las dos elecciones explicitas mandan sobre el default' {
+    foreach ($c in @(
+            @{ Dias = 2;  Resp = '';  Sigue = $true }, @{ Dias = 2;  Resp = 's'; Sigue = $true }, @{ Dias = 2;  Resp = 'N'; Sigue = $false },
+            @{ Dias = 60; Resp = 'S'; Sigue = $true }, @{ Dias = 60; Resp = ' n '; Sigue = $false })) {
+        [string] $abierto = Get-Smoke166Fecha -Dias $c.Dias
+        $e = New-Smoke166Env -AbiertoEl $abierto -PreEl $abierto
+        try {
+            [string] $caso = "{0} dias, respuesta '{1}'" -f $c.Dias, $c.Resp
+            [string] $antes = Get-Content -LiteralPath $e.State -Raw
+            $run = Invoke-Smoke166Run -Env $e -Answers @($c.Resp)
+            if ($run.Prompts.Count -ne 1) { throw ('{0}: {1} preguntas' -f $caso, $run.Prompts.Count) }
+            if ($c.Sigue) { Assert-Smoke166Sigue -Env $e -Antes $antes -Caso $caso } else { Assert-Smoke166Nuevo -Env $e -Abierto $abierto -Caso $caso }
+        } finally { Remove-Item -LiteralPath $e.Root -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+Test-SmokeFunction 'ServiceState' '#166: de hoy, otra PC, sin service, fecha rota o sin consola -> ninguna pregunta' {
+    [string] $hace60 = Get-Smoke166Fecha -Dias 60
+    foreach ($c in @(
+            @{ N = 'de hoy';        P = @{ AbiertoEl = (Get-Smoke166Fecha -Dias 0) };             I = $true;  Queda = $true },
+            @{ N = 'sin service';   P = @{ };                                                     I = $true;  Queda = $false },
+            @{ N = 'opened roto';   P = @{ AbiertoEl = 'ayer a la tarde' };                       I = $true;  Queda = $true },
+            @{ N = 'opened vacio';  P = @{ AbiertoEl = ' ' };                                     I = $true;  Queda = $true },
+            @{ N = 'sin consola';   P = @{ AbiertoEl = $hace60 };                                 I = $false; Queda = $true },
+            @{ N = 'de otra PC';    P = @{ AbiertoEl = $hace60; HostName = 'OTRA-PC' };           I = $true;  Queda = $false })) {
+        [hashtable] $p = $c.P
+        $e = New-Smoke166Env @p
+        try {
+            [string] $antes = ''
+            if (Test-Path -LiteralPath $e.State) { $antes = Get-Content -LiteralPath $e.State -Raw }
+            $run = Invoke-Smoke166Run -Env $e -Interactive $c.I
+            if ($run.Prompts.Count -ne 0) { throw ('{0}: pregunto' -f $c.N) }
+            if ($c.Queda) { Assert-Smoke166Sigue -Env $e -Antes $antes -Caso $c.N }
+            elseif (Test-Path -LiteralPath $e.State) { throw ('{0}: quedo un state' -f $c.N) }
+            # El de otra PC se cierra como hasta ahora: sin renglon de historial.
+            if (Test-Path -LiteralPath $e.Log) { throw ('{0}: escribio closed-runs.log' -f $c.N) }
+        } finally { Remove-Item -LiteralPath $e.Root -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+    # Estado roto: PCTk arranca igual.
+    $e = New-Smoke166Env
+    try {
+        Set-Content -LiteralPath $e.State -Value '{"hostname": "roto' -Encoding UTF8
+        if ((Invoke-Smoke166Run -Env $e).Prompts.Count -ne 0) { throw 'JSON roto: pregunto' }
+    } finally { Remove-Item -LiteralPath $e.Root -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+Test-SmokeFunction 'ServiceState' '#166: la pregunta sale una sola vez aunque el menu se redibuje 3 veces' {
+    $e = New-Smoke166Env -AbiertoEl (Get-Smoke166Fecha -Dias 3)
+    try {
+        $run = Invoke-Smoke166Run -Env $e -Redibujos 3
+        if ($run.Vueltas -ne 3) { throw ('el menu se dibujo {0} veces' -f $run.Vueltas) }
+        if ($run.Prompts.Count -ne 1) { throw ('esperaba 1 pregunta en 3 redibujos; hubo {0}' -f $run.Prompts.Count) }
+    } finally { Remove-Item -LiteralPath $e.Root -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+Test-SmokeFunction 'ServiceState' '#166: bordes: ayer 23:50 -> hoy 00:10 es 1 dia; 7 sigue, 8 empieza nuevo' {
+    [datetime] $ahora = (Get-Date).Date.AddMinutes(10)
+    foreach ($c in @(
+            @{ Abierto = $ahora.AddMinutes(-20);                  Dice = 'hace 1 dia)';  Sigue = $true },
+            @{ Abierto = $ahora.Date.AddDays(-7).AddMinutes(5);   Dice = 'hace 7 dias)'; Sigue = $true },
+            @{ Abierto = $ahora.Date.AddDays(-8).AddHours(23);    Dice = 'hace 8 dias)'; Sigue = $false })) {
+        [string] $abierto = $c.Abierto.ToString('yyyy-MM-ddTHH:mm:sszzz')
+        $e = New-Smoke166Env -AbiertoEl $abierto
+        try {
+            [string] $antes = Get-Content -LiteralPath $e.State -Raw
+            $run = Invoke-Smoke166Run -Env $e -Ahora $ahora
+            if ($run.Prompts.Count -ne 1) { throw ('{0}: {1} preguntas' -f $c.Dice, $run.Prompts.Count) }
+            if ($run.Out -notmatch [regex]::Escape($c.Dice)) { throw ("no dice '{0}': {1}" -f $c.Dice, $run.Out) }
+            if ($run.Out -notmatch 'PRE: no se tomo') { throw 'sin PRE y no lo dice' }
+            if ($c.Sigue) { Assert-Smoke166Sigue -Env $e -Antes $antes -Caso $c.Dice } else { Assert-Smoke166Nuevo -Env $e -Abierto $abierto -Caso $c.Dice }
+        } finally { Remove-Item -LiteralPath $e.Root -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+Test-SmokeFunction 'ServiceState' '#166: una respuesta que no se entiende repregunta una vez y despues toma lo de Enter' {
+    foreach ($c in @(
+            @{ Dias = 2;  Resp = @('x', 'y');  Sigue = $true },
+            @{ Dias = 60; Resp = @('x', 'y');  Sigue = $false },
+            @{ Dias = 60; Resp = @('x', 's');  Sigue = $true })) {
+        [string] $abierto = Get-Smoke166Fecha -Dias $c.Dias
+        $e = New-Smoke166Env -AbiertoEl $abierto
+        try {
+            [string] $antes = Get-Content -LiteralPath $e.State -Raw
+            $run = Invoke-Smoke166Run -Env $e -Answers $c.Resp
+            [string] $caso = '{0} dias, {1}' -f $c.Dias, ($c.Resp -join '+')
+            if ($run.Prompts.Count -ne 2) { throw ('{0}: {1} preguntas, esperaba 2' -f $caso, $run.Prompts.Count) }
+            if ($c.Sigue) { Assert-Smoke166Sigue -Env $e -Antes $antes -Caso $caso } else { Assert-Smoke166Nuevo -Env $e -Abierto $abierto -Caso $caso }
+        } finally { Remove-Item -LiteralPath $e.Root -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+Test-SmokeFunction 'UninstallPreserve' '#166: el [U] solo da por tomado un paquete de las ultimas 24 horas' {
+    foreach ($c in @(
+            @{ N = 'hace 60 dias'; Closed = (Get-Smoke166Fecha -Dias 60);                                   Zips = 1 },
+            @{ N = 'hace 25 h';    Closed = (Get-Date).AddHours(-25).ToString('yyyy-MM-ddTHH:mm:sszzz');    Zips = 1 },
+            @{ N = 'hace 1 h';     Closed = (Get-Date).AddHours(-1).ToString('yyyy-MM-ddTHH:mm:sszzz');     Zips = 0 },
+            @{ N = 'ilegible';     Closed = 'x';                                                            Zips = 0 },
+            @{ N = 'sin closed_at'; Closed = $null;                                                         Zips = 0 })) {
+        $e = New-Smoke166Env
+        try {
+            Set-Content -LiteralPath (Join-Path $e.Root 'output\audit\hoy.jsonl') -Value '{"Action":"hoy"}' -Encoding UTF8
+            [string] $marker = Join-Path $e.Root 'output\state\last-bundle.json'
+            [string] $campo = ''
+            if ($null -ne $c.Closed) { $campo = '"closed_at":"' + $c.Closed + '",' }
+            Set-Content -LiteralPath $marker -Encoding UTF8 -Value ('{{"schema_version":"1.0","hostname":"{0}",{1}"zip_path":"C:\\Fake\\viejo.zip"}}' -f $env:COMPUTERNAME, $campo)
+            function Start-TelemetryJob { param([string] $Phase) return $null }
+            function Invoke-JobWithProgress { param([object[]] $Jobs, [string] $Activity, [int] $TimeoutSeconds) return @() }
+            function Write-ActionAudit { param($Action, $Status, $Summary, $Details) }
+            function Write-Host { }
+            $null = Save-PreUninstallArtifacts -InstallRoot $e.Root -ZipDestOverride (Join-Path $e.Root 'dest')
+            [object[]] $zips = @(Get-ChildItem -LiteralPath (Join-Path $e.Root 'dest') -Filter '*.zip' -File)
+            if ($zips.Count -ne $c.Zips) { throw ('marcador {0}: {1} ZIP, esperaba {2}' -f $c.N, $zips.Count, $c.Zips) }
+        } finally { Remove-Item -LiteralPath $e.Root -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+}
+
 Test-SmokeFunction 'ServiceState' 'Router [L] rutea a Invoke-ServiceClose -> Invoke-CloseService' {
     $ErrorActionPreference = 'Stop'
     # La cadena cambio al unificar [L]/[U]: el dispatch va a Invoke-ServiceClose,
@@ -8266,7 +8506,7 @@ Test-SmokeFunction 'ServiceState' 'Marcador de bundle: round-trip, otro host no 
 
         [string] $p = Set-LastBundleMarker -ZipPath 'C:\Fake\Desktop\bundle.zip' `
                                            -OutputRootOverride $tmpRoot `
-                                           -ClosedAtOverride '2026-07-26T10:00:00-03:00'
+                                           -ClosedAtOverride ((Get-Date).ToString('yyyy-MM-ddTHH:mm:sszzz'))
         if ([string]::IsNullOrEmpty($p))  { throw 'Set-LastBundleMarker no devolvio ruta' }
         if (-not (Test-Path -LiteralPath $p)) { throw 'el marcador no se escribio a disco' }
 
