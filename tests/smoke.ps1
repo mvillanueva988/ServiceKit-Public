@@ -10767,6 +10767,14 @@ Test-SmokeFunction 'Firma156' '#156 manifest real: shutup10 trae signer y valida
 # ─── #98: lector de eventos del sistema (tests en tests/eventos.ps1) ──────────
 . (Join-Path $PSScriptRoot 'eventos.ps1')
 
+# ─── #161: actualizar no borra los datos del operador (tests/install-update.ps1) ─
+# El archivo solo corre los 8 casos (~70 s); aca A, C, F y un k de cada dos en G.
+Test-SmokeFunction 'InstallUpdate' '#161 instalador real: datos a salvo ante fallo o corte (A,C,F,G/2)' {
+    $ErrorActionPreference = 'Continue'   # el stderr del hijo no es el veredicto
+    $out = (& powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'install-update.ps1') -Case 'A,C,F,G' -GStep 2 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 0) { throw $out.Trim() }
+}
+
 # ─── Reporte ──────────────────────────────────────────────────────────────────
 Write-Host ''
 Write-Host '────────────────────────────────────────────────────────────────────'

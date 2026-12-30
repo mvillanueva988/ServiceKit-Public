@@ -20,8 +20,13 @@ if ($GitHubRepo -match 'TU_' -or $GitHubRepo -eq '') {
 
 [string] $zipDest     = Join-Path $env:TEMP 'PCTk-update.zip'
 [string] $shaDest     = Join-Path $env:TEMP 'PCTk-update.zip.sha256'
-[string] $toolsBinSrc = Join-Path $InstallPath 'tools\bin'
-[string] $toolsBinBak = Join-Path $env:TEMP   'PCTk-toolsbin-backup'
+# Hermanas de la instalacion, en el mismo volumen: mover entre ellas es un rename.
+[string] $newPath     = $InstallPath.TrimEnd('\') + '.nueva'
+[string] $oldPath     = $InstallPath.TrimEnd('\') + '.anterior'
+# Carpetas del operador que se traen enteras de la instalacion anterior.
+[string[]] $rescueDirs  = @('output', 'tools\bin')
+# Recetas que trae el repo. Cualquier otro archivo de data\profiles\named\ es del operador.
+[string[]] $shippedRecipes = @('README.md', '_sample.json', 'gaming-template.json')
 
 # Forzar TLS 1.2 antes de cualquier llamada de red (Windows 7/8 defaultean a TLS 1.0)
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
@@ -102,7 +107,154 @@ function Invoke-ToolkitMain {
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $Path
 }
 
+# ── Datos del operador ───────────────────────────────────────────────────────
+# Actualizar = extraer a .nueva, apartar la instalacion a .anterior, poner .nueva
+# en su lugar y traer los datos desde .anterior. Nada se borra hasta que no queda
+# nada por traer, asi un fallo o un corte en cualquier paso se puede reanudar.
+# Los intercambios van con Rename-Item y NO con Move-Item: en PS 5.1, Move-Item de
+# una carpeta con un archivo abierto la mueve A MEDIAS; Rename-Item falla entero.
+
+function Remove-PctkItem {
+    # Borrado que no frena la instalacion: devuelve $false si no pudo.
+    param([Parameter(Mandatory)] [string] $Path)
+
+    if (-not (Test-Path -LiteralPath $Path)) { return $true }
+    try {
+        Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction Stop
+        return $true
+    }
+    catch {
+        Write-Host ("  [!] No se pudo borrar '{0}': {1}" -f $Path, $_.Exception.Message) -ForegroundColor DarkGray
+        return $false
+    }
+}
+
+function Get-PctkLocalMain {
+    # El main.ps1 que se puede arrancar: el instalado o, si quedo apartado, el anterior.
+    foreach ($root in @($InstallPath, $oldPath)) {
+        [string] $main = Join-Path $root 'main.ps1'
+        if (Test-Path -LiteralPath $main) { return $main }
+    }
+    return ''
+}
+
+function Start-PctkLocal {
+    [string] $main = Get-PctkLocalMain
+    if ($main -eq '') { return $false }
+    Write-Host '  [!] Lanzando version local...' -ForegroundColor Yellow
+    Invoke-ToolkitMain -Path $main
+    return $true
+}
+
+function Merge-PctkPath {
+    # Mueve Source a Destination sin pisar nada: las carpetas se combinan y, si un
+    # archivo ya existe, el que llega queda al lado como <nombre>.previo.<ext>.
+    param(
+        [Parameter(Mandatory)] [string] $Source,
+        [Parameter(Mandatory)] [string] $Destination
+    )
+
+    try {
+        if (-not (Test-Path -LiteralPath $Source)) { return }
+        if (Test-Path -LiteralPath $Destination) {
+            if ((Test-Path -LiteralPath $Source -PathType Container) -and (Test-Path -LiteralPath $Destination -PathType Container)) {
+                foreach ($child in @(Get-ChildItem -LiteralPath $Source -Force -ErrorAction Stop)) {
+                    Merge-PctkPath -Source $child.FullName -Destination (Join-Path $Destination $child.Name)
+                }
+                return
+            }
+            [string] $dir  = Split-Path -Parent $Destination
+            [string] $base = [System.IO.Path]::GetFileNameWithoutExtension($Destination)
+            [string] $ext  = [System.IO.Path]::GetExtension($Destination)
+            [int] $n = 1
+            $Destination = Join-Path $dir ($base + '.previo' + $ext)
+            while (Test-Path -LiteralPath $Destination) {
+                $n++
+                $Destination = Join-Path $dir ($base + '.previo' + $n + $ext)
+            }
+        }
+        [void] [System.IO.Directory]::CreateDirectory((Split-Path -Parent $Destination))
+        Move-Item -LiteralPath $Source -Destination $Destination -ErrorAction Stop
+    }
+    catch {
+        Write-Host ("  [!] No se pudo recuperar '{0}': {1}" -f $Source, $_.Exception.Message) -ForegroundColor Yellow
+    }
+}
+
+function Get-PctkRecipesToRescue {
+    # Recetas de .anterior que la instalacion nueva no tiene (o tiene distintas).
+    $from = Join-Path $oldPath 'data\profiles\named'
+    if (-not (Test-Path -LiteralPath $from)) { return }
+    $to = Join-Path $InstallPath 'data\profiles\named'
+    foreach ($f in @(Get-ChildItem -LiteralPath $from -Recurse -File -Force -ErrorAction Stop)) {
+        [string] $rel  = $f.FullName.Substring((Get-Item -LiteralPath $from -Force).FullName.Length + 1)
+        [string] $dest = Join-Path $to $rel
+        if (Test-Path -LiteralPath $dest) {
+            if ($shippedRecipes -contains $rel) { continue }
+            if ((Get-FileHash -LiteralPath $f.FullName).Hash -eq (Get-FileHash -LiteralPath $dest).Hash) { continue }
+        }
+        [pscustomobject]@{ Source = $f.FullName; Destination = $dest }
+    }
+}
+
+function Test-PctkDataPending {
+    # $true si en .anterior queda algo del operador. Ante la duda, $true.
+    try {
+        foreach ($rel in $rescueDirs) {
+            [string] $path = Join-Path $oldPath $rel
+            if ((Test-Path -LiteralPath $path) -and
+                ($null -ne (Get-ChildItem -LiteralPath $path -Recurse -File -Force -ErrorAction Stop | Select-Object -First 1))) {
+                return $true
+            }
+        }
+        return ($null -ne (Get-PctkRecipesToRescue | Select-Object -First 1))
+    }
+    catch { return $true }
+}
+
+function Complete-PctkRescue {
+    # Trae los datos desde .anterior a la instalacion y borra .anterior solo si no quedo nada.
+    foreach ($rel in $rescueDirs) {
+        Merge-PctkPath -Source (Join-Path $oldPath $rel) -Destination (Join-Path $InstallPath $rel)
+    }
+    try {
+        foreach ($r in @(Get-PctkRecipesToRescue)) {
+            Merge-PctkPath -Source $r.Source -Destination $r.Destination
+        }
+    }
+    catch {
+        Write-Host ("  [!] No se pudieron recuperar las recetas: {0}" -f $_.Exception.Message) -ForegroundColor Yellow
+    }
+
+    if (Test-PctkDataPending) {
+        Write-Host ("  [!] Quedaron datos sin recuperar en '{0}'. No borrar esa carpeta." -f $oldPath) -ForegroundColor Red
+        Write-Host '      Cerra PCTk y las ventanas abiertas ahi, y volve a correr el instalador.' -ForegroundColor DarkGray
+        return
+    }
+    [void] (Remove-PctkItem -Path $oldPath)
+}
+
+function Resume-PctkUpdate {
+    # Termina una actualizacion que se corto a la mitad. No usa la red.
+    if (-not (Test-Path -LiteralPath $oldPath)) { return }
+    if (-not (Test-Path -LiteralPath $InstallPath)) {
+        if (-not (Test-Path -LiteralPath (Join-Path $oldPath 'main.ps1'))) { return }
+        try {
+            Rename-Item -LiteralPath $oldPath -NewName (Split-Path -Leaf $InstallPath) -ErrorAction Stop
+        }
+        catch {
+            Write-Host ("  [!] No se pudo restituir '{0}': {1}" -f $oldPath, $_.Exception.Message) -ForegroundColor Yellow
+        }
+        return
+    }
+    if (Test-Path -LiteralPath (Join-Path $InstallPath 'main.ps1')) {
+        Complete-PctkRescue
+    }
+}
+
 function Invoke-Launch {
+    Resume-PctkUpdate
+
     # ── Intentar descarga desde GitHub Releases ───────────────────────────────
     [string] $downloadUrl = ''
     [string] $shaUrl      = ''
@@ -121,9 +273,9 @@ function Invoke-Launch {
     }
     catch {
         # Fallback: si ya hay versión local, usarla
-        if (Test-Path (Join-Path $InstallPath 'main.ps1')) {
-            Write-Host '  [!] No se pudo descargar actualizacion. Lanzando version local...' -ForegroundColor Yellow
-            Invoke-ToolkitMain -Path (Join-Path $InstallPath 'main.ps1')
+        if ((Get-PctkLocalMain) -ne '') {
+            Write-Host '  [!] No se pudo descargar actualizacion.' -ForegroundColor Yellow
+            [void] (Start-PctkLocal)
             return
         }
         # Error fatal: sin internet y sin versión local
@@ -149,11 +301,7 @@ function Invoke-Launch {
     catch {
         Write-Host "  [!] Error al descargar: $($_.Exception.Message)" -ForegroundColor Red
         # Intentar fallback local
-        if (Test-Path (Join-Path $InstallPath 'main.ps1')) {
-            Write-Host '  [!] Lanzando version local...' -ForegroundColor Yellow
-            Invoke-ToolkitMain -Path (Join-Path $InstallPath 'main.ps1')
-        }
-        else {
+        if (-not (Start-PctkLocal)) {
             Write-Host '  [!] Sin version local disponible.' -ForegroundColor Red
             Write-Host "      https://github.com/$GitHubRepo/releases" -ForegroundColor DarkGray
         }
@@ -166,12 +314,9 @@ function Invoke-Launch {
 
     if ([string]::IsNullOrWhiteSpace($expectedSha)) {
         Write-Host '  [!] Checksum SHA-256 invalido o vacio.' -ForegroundColor Red
-        if (Test-Path $zipDest) { Remove-Item $zipDest -Force }
-        if (Test-Path $shaDest) { Remove-Item $shaDest -Force }
-        if (Test-Path (Join-Path $InstallPath 'main.ps1')) {
-            Write-Host '  [!] Lanzando version local...' -ForegroundColor Yellow
-            Invoke-ToolkitMain -Path (Join-Path $InstallPath 'main.ps1')
-        }
+        [void] (Remove-PctkItem -Path $zipDest)
+        [void] (Remove-PctkItem -Path $shaDest)
+        [void] (Start-PctkLocal)
         return
     }
 
@@ -179,49 +324,67 @@ function Invoke-Launch {
         Write-Host '  [!] Checksum SHA-256 no coincide. Se cancela la instalacion.' -ForegroundColor Red
         Write-Host ("      Esperado: {0}" -f $expectedSha) -ForegroundColor DarkGray
         Write-Host ("      Obtenido: {0}" -f $actualSha) -ForegroundColor DarkGray
-        if (Test-Path $zipDest) { Remove-Item $zipDest -Force }
-        if (Test-Path $shaDest) { Remove-Item $shaDest -Force }
-        if (Test-Path (Join-Path $InstallPath 'main.ps1')) {
-            Write-Host '  [!] Lanzando version local...' -ForegroundColor Yellow
-            Invoke-ToolkitMain -Path (Join-Path $InstallPath 'main.ps1')
-        }
+        [void] (Remove-PctkItem -Path $zipDest)
+        [void] (Remove-PctkItem -Path $shaDest)
+        [void] (Start-PctkLocal)
         return
     }
 
-    if (Test-Path $shaDest) { Remove-Item $shaDest -Force }
+    [void] (Remove-PctkItem -Path $shaDest)
 
-    # ── Preservar tools\bin\ ──────────────────────────────────────────────────
-    [bool] $hadToolsBin = $false
-    if (Test-Path $toolsBinSrc) {
-        if (Test-Path $toolsBinBak) { Remove-Item $toolsBinBak -Recurse -Force }
-        Move-Item -Path $toolsBinSrc -Destination $toolsBinBak
-        $hadToolsBin = $true
+    # ── Guard: no tocar una carpeta que no es PCTk ────────────────────────────
+    if ((Test-Path -LiteralPath $InstallPath) -and
+        -not (Test-Path -LiteralPath (Join-Path $InstallPath 'main.ps1'))) {
+        Write-Host ("  [!] '{0}' existe y no parece una instalacion de PCTk; no se borra nada." -f $InstallPath) -ForegroundColor Red
+        Write-Host '      Revisa, elige otra ruta o borra manualmente.' -ForegroundColor DarkGray
+        return
     }
 
-    # ── Extraer ZIP ───────────────────────────────────────────────────────────
+    # ── Extraer aparte ────────────────────────────────────────────────────────
     Write-Host '  Instalando...' -ForegroundColor Cyan
-    if (Test-Path $InstallPath) {
-        if (-not (Test-Path (Join-Path $InstallPath 'main.ps1'))) {
-            if ($hadToolsBin -and (Test-Path $toolsBinBak)) {
-                Move-Item -Path $toolsBinBak -Destination $toolsBinSrc
-            }
-            Write-Host ("  [!] '{0}' existe y no parece una instalacion de PCTk; no se borra nada." -f $InstallPath) -ForegroundColor Red
-            Write-Host '      Revisa, elige otra ruta o borra manualmente.' -ForegroundColor DarkGray
+    try {
+        if (Test-Path -LiteralPath $newPath) { Remove-Item -LiteralPath $newPath -Recurse -Force -ErrorAction Stop }
+        Expand-PctkZip -Path $zipDest -DestinationPath $newPath
+        if (-not (Test-Path -LiteralPath (Join-Path $newPath 'main.ps1'))) { throw 'El ZIP no trae main.ps1.' }
+    }
+    catch {
+        Write-Host ("  [!] No se pudo extraer la actualizacion: {0}" -f $_.Exception.Message) -ForegroundColor Red
+        [void] (Remove-PctkItem -Path $newPath)
+        [void] (Remove-PctkItem -Path $zipDest)
+        [void] (Start-PctkLocal)
+        return
+    }
+    [void] (Remove-PctkItem -Path $zipDest)
+
+    # ── Apartar la instalacion actual ─────────────────────────────────────────
+    if (Test-Path -LiteralPath $InstallPath) {
+        try {
+            if (Test-Path -LiteralPath $oldPath) { throw ("todavia existe '{0}'" -f $oldPath) }
+            Rename-Item -LiteralPath $InstallPath -NewName (Split-Path -Leaf $oldPath) -ErrorAction Stop
+        }
+        catch {
+            Write-Host ("  [!] No se actualizo: {0}" -f $_.Exception.Message) -ForegroundColor Red
+            Write-Host '      Cerra PCTk y las ventanas abiertas en su carpeta, y volve a correr el instalador.' -ForegroundColor DarkGray
+            [void] (Remove-PctkItem -Path $newPath)
+            [void] (Start-PctkLocal)
             return
         }
-        Remove-Item $InstallPath -Recurse -Force
     }
-    Expand-PctkZip -Path $zipDest -DestinationPath $InstallPath
-    Remove-Item $zipDest -Force
 
-    # ── Restaurar tools\bin\ ──────────────────────────────────────────────────
-    if ($hadToolsBin -and (Test-Path $toolsBinBak)) {
-        [string] $toolsBinTarget = Join-Path $InstallPath 'tools\bin'
-        if (-not (Test-Path (Join-Path $InstallPath 'tools'))) {
-            New-Item -ItemType Directory -Path (Join-Path $InstallPath 'tools') | Out-Null
-        }
-        Move-Item -Path $toolsBinBak -Destination $toolsBinTarget
+    # ── Poner la nueva en su lugar ────────────────────────────────────────────
+    try {
+        Rename-Item -LiteralPath $newPath -NewName (Split-Path -Leaf $InstallPath) -ErrorAction Stop
     }
+    catch {
+        Write-Host ("  [!] No se pudo instalar la actualizacion: {0}" -f $_.Exception.Message) -ForegroundColor Red
+        Resume-PctkUpdate
+        [void] (Remove-PctkItem -Path $newPath)
+        [void] (Start-PctkLocal)
+        return
+    }
+
+    # ── Recuperar datos ───────────────────────────────────────────────────────
+    if (Test-Path -LiteralPath $oldPath) { Complete-PctkRescue }
 
     # ── Lanzar ───────────────────────────────────────────────────────────────
     Write-Host '  Listo.' -ForegroundColor Green
