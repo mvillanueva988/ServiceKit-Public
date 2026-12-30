@@ -253,6 +253,7 @@ function New-RunMeta {
         status             = 'closed'
         amount_charged_ars = $null
         notes              = ''
+        toolkit_version    = $(if (Get-Command -Name 'Get-PctkToolkitVersion' -CommandType Function -ErrorAction SilentlyContinue) { Get-PctkToolkitVersion } else { '' })
     }
 }
 
@@ -284,7 +285,9 @@ function Invoke-CloseService {
         # Override de paths AnyDesk (para test sin AnyDesk instalado)
         [Parameter()] [string[]] $AnyDeskConfPaths   = @(),
         # Raiz del TOOLKIT para los helpers de ServiceState. Ver nota de $stateRoot.
-        [Parameter()] [string]   $ToolkitRootOverride = ''
+        [Parameter()] [string]   $ToolkitRootOverride = '',
+        # #160 T1: el perfil de la maquina, para el sobre de datos ($null = sin perfil)
+        [Parameter()] [object]   $MachineProfile = $null
     )
 
     Write-PctkWork '  Cerrando service...'
@@ -406,9 +409,10 @@ function Invoke-CloseService {
         catch { Write-PctkWarn ('  [!] No se pudo borrar la comparacion anterior: {0}' -f $_.Exception.Message) }
     }
     [string] $comparePath = $null
+    $cmpObj = $null
     try {
         if (Get-Command -Name 'Compare-Snapshot' -CommandType Function -ErrorAction SilentlyContinue) {
-            [object] $cmpObj = Compare-Snapshot
+            $cmpObj = Compare-Snapshot
             if ($null -ne $cmpObj) {
                 [string] $stateDir2 = Join-Path $outputRoot 'state'
                 if (-not (Test-Path -LiteralPath $stateDir2 -PathType Container)) {
@@ -433,6 +437,14 @@ function Invoke-CloseService {
             Write-PctkWarn ('  [!] No se pudo guardar la comparacion: {0}' -f $_.Exception.Message)
         }
         $comparePath = $null
+    }
+
+    # ── Paso 3c: el sobre de datos para el CRM (#160 T1) ─────────────────────
+    # Va ADENTRO del ZIP: el reintento de un paquete pendiente manda los datos de
+    # ese paquete. Save-DatosService no tira: si falla, el ZIP sale sin ellos.
+    [string] $datosPath = ''
+    if (Get-Command -Name 'Save-DatosService' -CommandType Function -ErrorAction SilentlyContinue) {
+        $datosPath = Save-DatosService -OutputRoot $outputRoot -MachineProfile $MachineProfile -Compare $cmpObj
     }
 
     # ── Paso 4: incluir clients/ si existe (run-dir de [1] si se uso) ────────
@@ -476,6 +488,9 @@ function Invoke-CloseService {
     }
     if (-not [string]::IsNullOrEmpty($comparePath) -and (Test-Path -LiteralPath $comparePath)) {
         $extras += $comparePath
+    }
+    if (-not [string]::IsNullOrEmpty($datosPath)) {
+        $extras += $datosPath
     }
     if (-not [string]::IsNullOrEmpty($clientsDirOk)) {
         $extras += $clientsDirOk
@@ -524,7 +539,10 @@ function Invoke-CloseService {
         Write-PctkWarn ('  [!] El bundle no se creo (estado {0}); el service queda ABIERTO para reintentar [L].' -f $result.Status)
     }
 
-    # ── Paso 8: limpiar meta temporal (ya esta en el ZIP) ────────────────────
+    # ── Paso 8: limpiar meta y datos temporales (ya estan en el ZIP) ─────────
+    if (-not [string]::IsNullOrEmpty($datosPath) -and (Test-Path -LiteralPath $datosPath)) {
+        Remove-Item -LiteralPath $datosPath -Force -ErrorAction SilentlyContinue
+    }
     if (-not [string]::IsNullOrEmpty($metaTmpPath) -and (Test-Path -LiteralPath $metaTmpPath)) {
         Remove-Item -LiteralPath $metaTmpPath -Force -ErrorAction SilentlyContinue
     }

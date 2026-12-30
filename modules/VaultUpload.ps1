@@ -335,7 +335,7 @@ function Invoke-VaultDepositOffer {
             # y guardar viven en CrmUpload.ps1, aca solo esta la pregunta.
             Write-Host ''
             Write-PctkHint '  Esta PC todavia no tiene la conexion al CRM. Pega el codigo (una sola vez).'
-            Write-PctkHint '  Sale del CRM con: node scripts/nuevo-token.ts "nombre de esta PC"'
+            Write-PctkHint '  Sale del CRM, en "Llaves de subida".'
             [string] $codigo = Read-Host '  Codigo de conexion (Enter para saltear)'
 
             if ([string]::IsNullOrWhiteSpace($codigo)) {

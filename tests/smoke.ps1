@@ -9459,6 +9459,623 @@ Test-SmokeFunction 'CrmUpload' 'el [L] sigue cableado a la subida (no se descone
     if ($null -eq $llamada) { throw 'Invoke-ServiceClose ya no llama a Invoke-CrmUploadOffer' }
 }
 
+# ─── #160 T1: el [L] manda los datos del service con el paquete (datos.json) ──
+# Todo por los HANDLERS ([L] = Invoke-CloseService / Invoke-ServiceClose) sobre una
+# raiz temporal propia. El segundo pedido corre contra un servidor HTTP REAL en
+# localhost. Ningun dato real: nombres, rutas e ids inventados.
+function New-T1Root {
+    [string] $root = Join-Path ([System.IO.Path]::GetTempPath()) ('pctk-t1-' + [guid]::NewGuid().ToString('N'))
+    foreach ($d in @('output\snapshots', 'output\state', 'output\audit', 'modules', 'zip')) {
+        $null = New-Item -ItemType Directory -Path (Join-Path $root $d) -Force
+    }
+    return $root
+}
+function Invoke-T1 {
+    param([scriptblock] $Body)
+    $ErrorActionPreference = 'Stop'
+    Set-StrictMode -Version Latest
+    [string] $root = New-T1Root
+    try { & $Body $root } finally { Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue }
+}
+function Add-T1Snap {
+    param([string] $Root, [string] $Name, [string] $Stamp, [datetime] $Write, [hashtable] $Extra = @{})
+    $obj = [ordered]@{
+        Timestamp = $Stamp; ComputerName = 'PC-T1'
+        CPU = [ordered]@{ Name = 'CPU-' + $Name; Cores = 8; Threads = 16 }
+        RamTotalGb = 16.0
+        RamSlots = @([ordered]@{ Slot = 'DIMM0'; CapacityGb = 16; SpeedMhz = 3200 })
+        Disks = @([ordered]@{ Name = 'Disco inventado'; SizeGb = 480; MediaType = 'SSD'; HealthStatus = 'Healthy' })
+        Volumes = @(); Services = [ordered]@{ RunningCount = 10; BloatRunning = @() }
+        StartupCount = 5; MultipleAvProblem = $false; UptimeHours = 5.0; Battery = $null
+        TopProcesses = @([ordered]@{ Name = 'secreto-de-uso'; WorkingSetMb = 1 })
+        Steam = [ordered]@{ Installed = $true }
+        MachineIds = [ordered]@{ BoardUuid = '11111111-2222-3333-4444-555555555555'; MachineGuid = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee' }
+    }
+    foreach ($k in $Extra.Keys) { $obj[$k] = $Extra[$k] }
+    [string] $p = Join-Path $Root ('output\snapshots\' + $Name)
+    ($obj | ConvertTo-Json -Depth 8) | Out-File -LiteralPath $p -Encoding UTF8
+    (Microsoft.PowerShell.Management\Get-Item -LiteralPath $p).LastWriteTime = $Write
+}
+function Add-T1Audit {
+    param([string] $Root, [string] $Day, [string] $Time, [string] $Action, [string] $Status = 'Success', [string] $Summary = '', [object] $Details = $null)
+    $e = [ordered]@{ Timestamp = ('{0}T{1}-03:00' -f $Day, $Time); Action = $Action; Status = $Status; Summary = $Summary; Details = $Details }
+    [System.IO.File]::AppendAllText((Join-Path $Root ('output\audit\{0}.jsonl' -f $Day)),
+        (($e | ConvertTo-Json -Compress -Depth 8) + "`r`n"), (New-Object System.Text.UTF8Encoding $false))
+}
+function New-T1Profile {
+    param([string[]] $Advisories = @('aviso unico'))
+    return [PSCustomObject]@{
+        Tier = 'Mid'; DGpuVramMb = 6144; RamConfiguredMhz = 2933; Hags = 'On'; Advisories = $Advisories
+        Win11Readiness = [PSCustomObject]@{ Veredicto = 'apto'; Motivo = ''; WindowsVersion = 'Windows 10'
+            Items = [object[]] @([PSCustomObject]@{ Id = 'CPU'; Estado = 'si' }); Alertas = [object[]] @(); Cppc = 'no verificable'
+            PxHlpa64 = 'no'; Facts = [PSCustomObject]@{ SecretoDeFacts = 'no-debe-viajar' } }
+    }
+}
+function Read-T1ZipEntry {
+    param([string] $Zip, [string] $Name)
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $za = [System.IO.Compression.ZipFile]::OpenRead($Zip)
+    try {
+        foreach ($e in $za.Entries) {
+            if ($e.FullName -ne $Name) { continue }
+            $ms = New-Object System.IO.MemoryStream
+            $s = $e.Open()
+            try { $s.CopyTo($ms) } finally { $s.Dispose() }
+            return ,($ms.ToArray())
+        }
+    } finally { $za.Dispose() }
+    return $null
+}
+# Handler del [L] (Invoke-CloseService) con Compare-Snapshot REAL sobre la raiz temporal.
+function Invoke-T1Close {
+    param([string] $Root, [object] $MachineProfile = $null)
+    function Start-TelemetryJob { param([string] $Phase) return $null }
+    function Invoke-JobWithProgress { param([object[]] $Jobs, [string] $Activity, [int] $TimeoutSeconds) return @() }
+    function Write-ActionAudit { param($Action, $Status, $Summary, $Details) }
+    $old = $script:TelemetryModulePath
+    try {
+        $script:TelemetryModulePath = Join-Path $Root 'modules\Telemetry.ps1'
+        $r = Invoke-CloseService -OutputRootOverride (Join-Path $Root 'output') -DestDirOverride (Join-Path $Root 'zip') `
+                                 -ToolkitRootOverride $Root -TimestampOverride ('t1-' + [guid]::NewGuid().ToString('N').Substring(0, 8)) `
+                                 -AnyDeskConfPaths @((Join-Path $Root 'no-hay.conf')) -MachineProfile $MachineProfile
+    } finally { $script:TelemetryModulePath = $old }
+    if ($r.Status -ne 'OK') { throw ('[L] Status={0}' -f $r.Status) }
+    $bytes = Read-T1ZipEntry -Zip $r.ZipPath -Name 'datos.json'
+    [string] $text = ''
+    $sobre = $null
+    if ($null -ne $bytes) {
+        if ($bytes[0] -eq 0xEF) { throw 'datos.json salio con BOM' }
+        $text = [System.Text.Encoding]::UTF8.GetString($bytes)
+        $sobre = $text | ConvertFrom-Json
+    }
+    return [PSCustomObject]@{ Result = $r; Text = $text; Sobre = $sobre }
+}
+
+Test-SmokeFunction 'DatosService' 'T1 (a) snapshot real por el job: SchemaVersion 2, MachineIds, campos viejos en el mismo orden' {
+    Invoke-T1 { param($root)
+        Copy-Item -LiteralPath (Join-Path $repoRoot 'modules\Telemetry.ps1') -Destination (Join-Path $root 'modules')
+        $old = $script:TelemetryModulePath
+        try {
+            $script:TelemetryModulePath = Join-Path $root 'modules\Telemetry.ps1'
+            $job = Start-TelemetryJob -Phase Pre
+        } finally { $script:TelemetryModulePath = $old }
+        try {
+            $null = Wait-Job -Job $job -Timeout 120
+            $res = Receive-Job -Job $job -ErrorAction Stop
+        } finally { Remove-Job -Job $job -Force }
+        $snap = Get-Content -LiteralPath $res.FilePath -Raw -Encoding UTF8 | ConvertFrom-Json
+        [string[]] $names = @($snap.PSObject.Properties | ForEach-Object { $_.Name })
+        [string[]] $expected = @('Phase','Timestamp','ComputerName','Manufacturer','Model','SerialNumber','SystemSku','Family','CPU','GPU',
+            'RamTotalGb','RamSlots','Disks','Volumes','PageFile','Services','StartupCount','TopProcesses','Battery','Antivirus',
+            'MultipleAvProblem','CpuTempC','UptimeHours','DeviceGuard','UsbDevices','HidDevices','DnsServers','ThermalZones',
+            'InstalledPrograms','Steam','PowerPlan','IsVirtualMachine','VmVendor','QueryTimings','Energy','Events','Windows',
+            'HvciRegistry','SchemaVersion','MachineIds')
+        if (($names -join ',') -ne ($expected -join ',')) { throw ('forma del snapshot: ' + ($names -join ',')) }
+        if ($snap.SchemaVersion -ne 2) { throw ('SchemaVersion={0}' -f $snap.SchemaVersion) }
+        [string] $ids = (@($snap.MachineIds.PSObject.Properties | ForEach-Object { $_.Name }) -join ',')
+        if ($ids -ne 'BoardUuid,MachineGuid') { throw ('MachineIds: ' + $ids) }
+        if ([string]::IsNullOrWhiteSpace([string] $snap.MachineIds.MachineGuid)) { throw 'MachineGuid vacio en esta PC' }
+        if ($null -eq $snap.QueryTimings.PSObject.Properties['Win32_ComputerSystemProduct']) { throw 'falta el renglon de QueryTimings' }
+        if ($null -ne $snap.Battery) {
+            [string[]] $bn = @($snap.Battery.PSObject.Properties | ForEach-Object { $_.Name })
+            if (($bn[-2..-1] -join ',') -ne 'DesignCapacityMwh,FullChargeCapacityMwh') { throw ('Battery: ' + ($bn -join ',')) }
+        }
+    }
+}
+Test-SmokeFunction 'DatosService' 'T1 bateria: mWh desde Get-BatteryHealth; sin dato queda null, nunca 0' {
+    Invoke-T1 { param($root)
+        function Get-CimInstance {
+            [CmdletBinding()] param([string] $ClassName, [string] $Namespace, [uint32] $OperationTimeoutSec, [string] $Filter)
+            if ($ClassName -eq 'Win32_SystemEnclosure') { return [PSCustomObject]@{ ChassisTypes = @(10) } }
+            if ($ClassName -eq 'Win32_Battery') { return [PSCustomObject]@{ EstimatedChargeRemaining = 80; BatteryStatus = 2 } }
+            CimCmdlets\Get-CimInstance @PSBoundParameters
+        }
+        function Test-IsVirtualMachine { param($ComputerSystem, $Bios) [PSCustomObject]@{ IsVirtual = $false; Vendor = '' } }
+        $script:t1Health = [PSCustomObject]@{ Percent = 78.6; Source = 'x'; CycleCount = 3; DesignedMwh = 45000; FullChargedMwh = 35380 }
+        function Get-BatteryHealth { param([int] $TimeoutSeconds) $script:t1Health }
+        $b = (Get-SystemSnapshot -Phase Pre).Battery
+        if ($b.DesignCapacityMwh -ne 45000 -or $b.FullChargeCapacityMwh -ne 35380) { throw ('mWh: {0}/{1}' -f $b.DesignCapacityMwh, $b.FullChargeCapacityMwh) }
+        foreach ($h in @($null, [PSCustomObject]@{ Percent = 90; Source = 'x'; CycleCount = $null; DesignedMwh = 0; FullChargedMwh = $null })) {
+            $script:t1Health = $h
+            $b = (Get-SystemSnapshot -Phase Pre).Battery
+            if ($null -ne $b.DesignCapacityMwh -or $null -ne $b.FullChargeCapacityMwh) { throw 'sin dato tiene que ser null' }
+        }
+    }
+}
+Test-SmokeFunction 'DatosService' 'T1 perfil: RamConfiguredMhz = la menor > 0; 0 si no se pudo leer' {
+    $ErrorActionPreference = 'Stop'
+    function Get-RamAdvisories { param($Modules) }
+    function Get-CimInstance {
+        [CmdletBinding()] param([string] $ClassName, [string] $Namespace, [uint32] $OperationTimeoutSec, [string] $Filter)
+        if ($ClassName -eq 'Win32_PhysicalMemory') {
+            foreach ($mhz in $script:t1Mhz) {
+                [PSCustomObject]@{ Capacity = 8GB; Speed = 3200; ConfiguredClockSpeed = $mhz; BankLabel = 'B'; DeviceLocator = 'D' }
+            }
+            return
+        }
+        CimCmdlets\Get-CimInstance @PSBoundParameters
+    }
+    $script:t1Mhz = @(3200, 0, 2666)
+    [int] $got = (Get-MachineProfile).RamConfiguredMhz
+    if ($got -ne 2666) { throw ('esperaba 2666; got {0}' -f $got) }
+    $script:t1Mhz = @(0)
+    $got = (Get-MachineProfile).RamConfiguredMhz
+    if ($got -ne 0) { throw ('sin dato esperaba 0; got {0}' -f $got) }
+}
+Test-SmokeFunction 'DatosService' 'T1 (b) handler [L]: datos.json con las claves, sin TopProcesses/Steam ni nombres de usuario' {
+    Invoke-T1 { param($root)
+        $events = [ordered]@{ Categories = @([ordered]@{ Key = 'k'; Count = 1; LastMessage = 'fallo en C:\Users\Juan Perez\AppData\x.exe y D:\Users\O''Brien & Co\y.dll y C:/Users/Juan Perez/z' }) }
+        Add-T1Snap -Root $root -Name '2026-12-30_090000_pre.json' -Stamp '2026-12-30 09:00:00' -Write ([datetime]'2026-12-30 09:00') `
+            -Extra @{ Events = $events; Services = [ordered]@{ RunningCount = 11; BloatRunning = @('c:\users\Juan Perez\svc') } }
+        Add-T1Snap -Root $root -Name '2026-12-30_110000_post.json' -Stamp '2026-12-30 11:00:00' -Write ([datetime]'2026-12-30 11:00') -Extra @{ Events = $events }
+        Add-T1Audit -Root $root -Day '2026-12-30' -Time '10:00:00' -Action 'Cleanup.Run' -Summary 'borrado C:\Users\O''Brien & Co\Temp y C:/Users/Juan Perez/Temp'
+        $r = Invoke-T1Close -Root $root -MachineProfile (New-T1Profile -Advisories @('perfil en C:\Users\Juan Perez'))
+        if ($null -eq $r.Sobre) { throw 'el ZIP no trae datos.json' }
+        [string] $keys = (@($r.Sobre.PSObject.Properties | ForEach-Object { $_.Name }) -join ',')
+        if ($keys -ne 'esquema,pctk,equipo,pre,post,compare,perfil,receta,acciones') { throw ('claves: ' + $keys) }
+        if ($r.Sobre.esquema -ne 2) { throw 'esquema' }
+        if ($r.Sobre.pctk -ne (Get-Content -LiteralPath (Join-Path $repoRoot 'VERSION') -Raw).Trim()) { throw ('pctk=' + $r.Sobre.pctk) }
+        [string] $eq = (@($r.Sobre.equipo.PSObject.Properties | ForEach-Object { $_.Name }) -join ',')
+        if ($eq -ne 'board_uuid,machine_guid,hostname') { throw ('equipo: ' + $eq) }
+        if ($r.Sobre.equipo.board_uuid -ne '11111111-2222-3333-4444-555555555555') { throw 'board_uuid' }
+        [string] $pf = (@($r.Sobre.perfil.PSObject.Properties | ForEach-Object { $_.Name }) -join ',')
+        if ($pf -ne 'tier,vram_gb,ram_mhz_real,hags,avisos,win11') { throw ('perfil: ' + $pf) }
+        if ($r.Sobre.perfil.vram_gb -ne 6 -or $r.Sobre.perfil.ram_mhz_real -ne 2933) { throw 'perfil: valores' }
+        if ($r.Sobre.perfil.win11.Veredicto -ne 'apto') { throw 'win11' }
+        if ($null -eq $r.Sobre.pre -or $null -eq $r.Sobre.post -or $null -eq $r.Sobre.compare) { throw 'faltan pre/post/compare' }
+        foreach ($bad in @('TopProcesses', '"Steam"', 'secreto-de-uso', 'Juan', 'Perez', 'Brien', 'no-debe-viajar', 'Facts')) {
+            if ($r.Text.Contains($bad)) { throw ("datos.json contiene '$bad'") }
+        }
+        if (-not $r.Sobre.pre.Events.Categories[0].LastMessage.Contains('C:\Users\***\AppData\x.exe')) { throw ('tapado: ' + $r.Sobre.pre.Events.Categories[0].LastMessage) }
+        if (-not $r.Sobre.pre.Events.Categories[0].LastMessage.Contains('D:\Users\***\y.dll y C:/Users/***/z')) { throw ('tapado: ' + $r.Sobre.pre.Events.Categories[0].LastMessage) }
+        if (-not $r.Sobre.acciones[0].resumen.Contains('C:\Users\***\Temp y C:/Users/***/Temp')) { throw ('tapado en acciones: ' + $r.Sobre.acciones[0].resumen) }
+        if (-not (($r.Sobre.compare.Improvements -join ' ').Contains('users\***\svc'))) { throw ('tapado en compare: ' + ($r.Sobre.compare.Improvements -join ' ')) }
+        $meta = [System.Text.Encoding]::UTF8.GetString((Read-T1ZipEntry -Zip $r.Result.ZipPath -Name 'bundle-meta.json')).TrimStart([char]0xFEFF) | ConvertFrom-Json
+        if ($meta.toolkit_version -ne $r.Sobre.pctk) { throw 'bundle-meta sin toolkit_version' }
+        if (Test-Path -LiteralPath (Join-Path $root 'output\state\datos.json')) { throw 'datos.json quedo en state' }
+    }
+}
+Test-SmokeFunction 'DatosService' 'T1 tapado sobre texto JSON: apostrofo, comilla que cierra, barras dobles, idempotente, sin romper el JSON' {
+    $ErrorActionPreference = 'Stop'
+    [string[]] $casos = @(
+        "C:\Users\O'Brien & Co\x", "no se hallo 'C:\Users\Ana' en disco", "linea`r`nE:\Users\Juan Perez",
+        "{\""p\"":\""C:\\Users\\Juan Perez\\a\""}", "C:\Users`r`notra cosa", "C:\Users\***\ya", "\\servidor\Users\ana\b"
+    )
+    foreach ($c in $casos) {
+        [string] $json = ([ordered]@{ t = $c } | ConvertTo-Json -Compress)
+        [string] $out = Protect-DatosRutas -Text $json -EsJson
+        $back = ($out | ConvertFrom-Json).t
+        foreach ($n in @('Brien', 'Juan', 'Perez', 'Ana', 'ana')) {
+            if ($back -cmatch ('(?<![A-Za-z])' + $n)) { throw ("quedo '$n' en: $back") }
+        }
+        if ((Protect-DatosRutas -Text $out -EsJson) -ne $out) { throw ('no es idempotente: ' + $out) }
+    }
+    [string] $q = ((Protect-DatosRutas -Text ([ordered]@{ t = $casos[1] } | ConvertTo-Json -Compress) -EsJson) | ConvertFrom-Json).t
+    if ($q -ne "no se hallo 'C:\Users\***' en disco") { throw ('se comio la comilla: ' + $q) }
+    [string] $sin = 'una tira ' + ('\' * 20000) + ' larga'
+    if ((Protect-DatosRutas -Text $sin) -ne $sin) { throw 'toco lo que no era' }
+}
+Test-SmokeFunction 'DatosService' 'T1 (c) handler [L]: POST viejo -> post/compare null; solo PRE; solo POST; carpeta vacia' {
+    $casos = @(
+        @{ N = 'PRE de hoy y POST viejo'; Pre = $true; Post = '2026-06-01'; WantPre = $true; WantPost = $false }
+        @{ N = 'solo PRE';  Pre = $true;  Post = '';           WantPre = $true;  WantPost = $false }
+        @{ N = 'solo POST'; Pre = $false; Post = '2026-12-30'; WantPre = $false; WantPost = $true }
+        @{ N = 'vacio';     Pre = $false; Post = '';           WantPre = $false; WantPost = $false }
+    )
+    foreach ($c in $casos) {
+        Invoke-T1 { param($root)
+            if ($c.Pre) { Add-T1Snap -Root $root -Name 'a_pre.json' -Stamp '2026-12-30 09:00:00' -Write ([datetime]'2026-12-30 09:00') }
+            if ($c.Post) { Add-T1Snap -Root $root -Name 'a_post.json' -Stamp ($c.Post + ' 11:00:00') -Write ([datetime]($c.Post + ' 11:00')) }
+            Add-T1Audit -Root $root -Day '2026-12-30' -Time '10:00:00' -Action 'Cleanup.Run'
+            $r = Invoke-T1Close -Root $root
+            if ($null -eq $r.Sobre) { throw ($c.N + ': sin datos.json') }
+            if (($null -ne $r.Sobre.pre) -ne $c.WantPre) { throw ($c.N + ': pre') }
+            if (($null -ne $r.Sobre.post) -ne $c.WantPost) { throw ($c.N + ': post') }
+            if ($null -ne $r.Sobre.compare) { throw ($c.N + ': compare tenia que ser null') }
+            if ($null -ne $r.Sobre.perfil) { throw ($c.N + ': sin perfil -> null') }
+            if ($null -ne $r.Sobre.receta) { throw ($c.N + ': sin receta -> null') }
+            if ($r.Text -notmatch '"acciones":\s*\[') { throw ($c.N + ': acciones no es arreglo') }
+            [int] $want = if ($c.Pre -or $c.Post) { 1 } else { 0 }
+            if (@($r.Sobre.acciones).Count -ne $want) { throw ('{0}: acciones={1}' -f $c.N, @($r.Sobre.acciones).Count) }
+        }
+    }
+}
+Test-SmokeFunction 'DatosService' 'T1 (d) handler [L]: un disco, un modulo, un aviso, un salteo, una accion -> arreglos de uno' {
+    Invoke-T1 { param($root)
+        Add-T1Snap -Root $root -Name 'a_pre.json' -Stamp '2026-12-30 09:00:00' -Write ([datetime]'2026-12-30 09:00')
+        Add-T1Audit -Root $root -Day '2026-12-30' -Time '10:00:00' -Action 'Profile.Apply.Office' -Details ([ordered]@{
+            UseCase = 'office'; Tier = 'Low'; Debloat = [ordered]@{ SkippedNames = @('SvcX') } })
+        $r = Invoke-T1Close -Root $root -MachineProfile (New-T1Profile)
+        foreach ($c in @(
+            @('pre.Disks', $r.Sobre.pre.Disks), @('pre.RamSlots', $r.Sobre.pre.RamSlots), @('perfil.avisos', $r.Sobre.perfil.avisos),
+            @('receta.salteos', $r.Sobre.receta.salteos), @('acciones', $r.Sobre.acciones), @('win11.Items', $r.Sobre.perfil.win11.Items))) {
+            if ($c[1] -isnot [System.Array] -or $c[1].Count -ne 1) { throw ($c[0] + ' no es un arreglo de uno') }
+        }
+        if ($r.Text -notmatch '"Alertas":\s*\[') { throw 'arreglo vacio tiene que seguir siendo arreglo' }
+    }
+}
+Test-SmokeFunction 'DatosService' 'T1 (e) acciones: desde el dia entero del PRE, sin Service.Close, lineas rotas fuera, <=200 y ultimas 800' {
+    Invoke-T1 { param($root)
+        Add-T1Snap -Root $root -Name 'a_pre.json' -Stamp '2026-12-29 15:00:00' -Write ([datetime]'2026-12-29 15:00')
+        Add-T1Audit -Root $root -Day '2026-12-28' -Time '23:59:59' -Action 'Dia.Anterior'
+        Add-T1Audit -Root $root -Day '2026-12-29' -Time '09:00:00' -Action 'Antes.Del.Pre' -Summary ('x' * 500)
+        [System.IO.File]::AppendAllText((Join-Path $root 'output\audit\2026-12-29.jsonl'), "{esto esta roto`r`n`r`n")
+        Add-T1Audit -Root $root -Day '2026-12-29' -Time '16:00:00' -Action 'Service.Close' -Status 'Started'
+        Add-T1Audit -Root $root -Day '2026-12-30' -Time '10:00:00' -Action 'Dia.Siguiente'
+        $r = Invoke-T1Close -Root $root
+        [string] $got = (@($r.Sobre.acciones | ForEach-Object { $_.accion }) -join ',')
+        if ($got -ne 'Antes.Del.Pre,Dia.Siguiente') { throw ('acciones: ' + $got) }
+        if ($r.Sobre.acciones[0].resumen.Length -ne 200) { throw ('resumen: ' + $r.Sobre.acciones[0].resumen.Length) }
+        [string] $f = (@($r.Sobre.acciones[0].PSObject.Properties | ForEach-Object { $_.Name }) -join ',')
+        if ($f -ne 'cuando,accion,estado,resumen') { throw ('campos: ' + $f) }
+        if ($r.Sobre.acciones[0].cuando -ne '2026-12-29T09:00:00-03:00') { throw ('cuando: ' + $r.Sobre.acciones[0].cuando) }
+    }
+    Invoke-T1 { param($root)
+        Add-T1Snap -Root $root -Name 'a_pre.json' -Stamp '2026-12-30 09:00:00' -Write ([datetime]'2026-12-30 09:00')
+        $sb = New-Object System.Text.StringBuilder
+        foreach ($i in 1..850) { $null = $sb.AppendLine('{"Timestamp":"2026-12-30T10:00:00-03:00","Action":"A' + $i + '","Status":"Success","Summary":"","Details":null}') }
+        [System.IO.File]::WriteAllText((Join-Path $root 'output\audit\2026-12-30.jsonl'), $sb.ToString())
+        $r = Invoke-T1Close -Root $root
+        if ($r.Sobre.acciones.Count -ne 800 -or $r.Sobre.acciones[0].accion -ne 'A51' -or $r.Sobre.acciones[799].accion -ne 'A850') {
+            throw ('tope: {0} desde {1}' -f $r.Sobre.acciones.Count, $r.Sobre.acciones[0].accion)
+        }
+    }
+}
+Test-SmokeFunction 'DatosService' 'T1 (e) receta: auto, nombrada (la ultima gana), ninguna, con sus salteos' {
+    $perf = [ordered]@{ PowerPlan = [ordered]@{ Success = $false; Skipped = $true; Reason = 'sin plan' }
+                        Visuals = [ordered]@{ Success = $true; Skipped = $false; Reason = '' }; PSShowComputerName = $false }
+    Invoke-T1 { param($root)
+        Add-T1Snap -Root $root -Name 'a_pre.json' -Stamp '2026-12-30 09:00:00' -Write ([datetime]'2026-12-30 09:00')
+        Add-T1Audit -Root $root -Day '2026-12-29' -Time '10:00:00' -Action 'Profile.Apply.Study' -Details ([ordered]@{ UseCase = 'study'; Tier = 'Low' })
+        $r = Invoke-T1Close -Root $root
+        if ($null -ne $r.Sobre.receta) { throw 'una receta de otra visita no es de este service' }
+
+        Add-T1Audit -Root $root -Day '2026-12-30' -Time '10:00:00' -Action 'Profile.Apply.Gaming' -Details ([ordered]@{
+            UseCase = 'gaming'; Tier = 'High'; Debloat = [ordered]@{ SkippedNames = @('SvcX', 'SvcY') }; Performance = $perf
+            Privacy = [ordered]@{ Path = 'skipped'; Success = $true; Detail = $null } })
+        $r = Invoke-T1Close -Root $root
+        $rc = $r.Sobre.receta
+        if ((@($rc.PSObject.Properties | ForEach-Object { $_.Name }) -join ',') -ne 'nombre,nivel,origen,salteos') { throw 'campos de receta' }
+        if ($rc.nombre -ne 'gaming' -or $rc.nivel -ne 'High' -or $rc.origen -ne 'auto') { throw ('auto: {0}/{1}/{2}' -f $rc.nombre, $rc.nivel, $rc.origen) }
+        [string] $pasos = (@($rc.salteos | ForEach-Object { $_.paso }) -join ',')
+        if ($pasos -ne 'Debloat.SvcX,Debloat.SvcY,Performance.PowerPlan,Privacy') { throw ('salteos: ' + $pasos) }
+        if ($rc.salteos[2].motivo -ne 'sin plan') { throw 'motivo' }
+
+        Add-T1Audit -Root $root -Day '2026-12-30' -Time '11:00:00' -Action 'Profile.Apply.Named' -Details ([ordered]@{
+            UseCase = 'named'; Tier = 'Mid'; Name = 'La de prueba'; Debloat = [ordered]@{ SkippedNames = @() }
+            Privacy = [ordered]@{ Path = 'oosu10'; Success = $true; Detail = $null }
+            GamingTweaks = [ordered]@{
+                Hvci = [ordered]@{ Applied = $false; Skipped = $true; Detail = 'no tocar (ausente)' }
+                Wslconfig = [ordered]@{ Applied = $false; Skipped = $true; Detail = 'WSL no instalado' }
+                OosuProfile = [ordered]@{ Applied = $false; Skipped = $true; Detail = 'via core privacy (level=x)' }
+                RebootNeeded = $false; Success = $true } })
+        $r = Invoke-T1Close -Root $root
+        $rc = $r.Sobre.receta
+        if ($rc.nombre -ne 'La de prueba' -or $rc.origen -ne 'nombrada' -or $rc.nivel -ne 'Mid') { throw 'nombrada' }
+        $pasos = (@($rc.salteos | ForEach-Object { $_.paso + '=' + $_.motivo }) -join ',')
+        if ($pasos -ne 'GamingTweaks.Wslconfig=WSL no instalado') { throw ('salteos nombrada: ' + $pasos) }
+    }
+}
+Test-SmokeFunction 'DatosService' 'T1 (f) armar el sobre tira -> el ZIP sale OK y el service se cierra' {
+    Invoke-T1 { param($root)
+        Add-T1Audit -Root $root -Day '2026-12-30' -Time '10:00:00' -Action 'Cleanup.Run'
+        $null = Open-ServiceState -OutputRootOverride $root
+        Set-Content -LiteralPath (Join-Path $root 'output\state\datos.json') -Value '{"viejo":1}'
+        $script:t1Warn = @()
+        function New-DatosService { throw 'armado roto (simulado)' }
+        function Write-PctkWarn { param([string] $Text) $script:t1Warn += $Text }
+        $r = Invoke-T1Close -Root $root
+        if ($null -ne $r.Sobre) { throw 'el ZIP lleva un datos.json viejo' }
+        if (($script:t1Warn -join '|') -notmatch 'datos del service') { throw 'no aviso' }
+        $st = Get-ServiceState -OutputRootOverride $root
+        if ($null -ne $st -and [bool] $st.open) { throw 'el service quedo abierto' }
+    }
+}
+
+# ── Segundo pedido: servidor HTTP real en localhost, en otro runspace ─────────
+function Start-T1Server {
+    $listener = $null
+    foreach ($try in 1..20) {
+        [int] $port = Get-Random -Minimum 20000 -Maximum 60000
+        $listener = [System.Net.HttpListener]::new()
+        $listener.Prefixes.Add(('http://localhost:{0}/' -f $port))
+        try { $listener.Start(); break } catch { $listener.Close(); $listener = $null }
+    }
+    if ($null -eq $listener) { throw 'no pude abrir un HttpListener en localhost' }
+    $cfg = [hashtable]::Synchronized(@{ Datos = 'ok'; Dup = $false; Token = 'BUENO'; Reqs = [System.Collections.ArrayList]::Synchronized((New-Object System.Collections.ArrayList)) })
+    $ps = [powershell]::Create()
+    [void] $ps.AddScript({
+        param($l, $cfg)
+        while ($l.IsListening) {
+            try { $c = $l.GetContext() } catch { break }
+            try {
+                $ms = New-Object System.IO.MemoryStream
+                $c.Request.InputStream.CopyTo($ms)
+                [string] $path = $c.Request.Url.AbsolutePath
+                [void] $cfg.Reqs.Add([PSCustomObject]@{
+                    Method = $c.Request.HttpMethod; Path = $path; Auth = [string] $c.Request.Headers['Authorization']
+                    Length = [string] $c.Request.Headers['Content-Length']; Type = [string] $c.Request.ContentType; Body = $ms.ToArray() })
+                [int] $code = 201
+                [string] $json = '{"ok":true,"id":"ID-DEVUELTO","clave":"bundles/x.zip","duplicado":' + ([string] [bool] $cfg.Dup).ToLower() + '}'
+                if ($c.Request.Headers['Authorization'] -ne ('Bearer ' + $cfg.Token)) {
+                    $code = 401; $json = '{"error":"Token de subida invalido."}'
+                } elseif ($path -like '*/datos') {
+                    $code = 200; $json = '{"ok":true}'
+                    switch ([string] $cfg.Datos) {
+                        '404'  { $code = 404; $json = 'Not found' }
+                        '500'  { $code = 500; $json = '{"error":"se rompio"}' }
+                        'slow' { Start-Sleep -Seconds 5 }
+                        'cut'  {
+                            $c.Response.ContentLength64 = 500
+                            $c.Response.OutputStream.Write([byte[]] (123, 34, 111), 0, 3)
+                            $c.Response.OutputStream.Flush()
+                            $c.Response.Abort()
+                            continue
+                        }
+                    }
+                }
+                [byte[]] $b = [System.Text.Encoding]::UTF8.GetBytes($json)
+                $c.Response.StatusCode = $code
+                $c.Response.ContentLength64 = $b.Length
+                $c.Response.OutputStream.Write($b, 0, $b.Length)
+                $c.Response.Close()
+            } catch { }
+        }
+    }).AddArgument($listener).AddArgument($cfg)
+    [void] $ps.BeginInvoke()
+    return [PSCustomObject]@{ Url = ('http://localhost:{0}' -f $port); Cfg = $cfg; Listener = $listener; Ps = $ps }
+}
+function Stop-T1Server {
+    param($Server)
+    try { $Server.Listener.Stop(); $Server.Listener.Close() } catch { }
+    try { $Server.Ps.Dispose() } catch { }
+}
+function New-T1Zip {
+    param([string] $Path, [string] $Datos = '')
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $za = [System.IO.Compression.ZipFile]::Open($Path, [System.IO.Compression.ZipArchiveMode]::Create)
+    try {
+        $entries = @{ 'bundle-meta.json' = '{}' }
+        if ($Datos -ne '') { $entries['datos.json'] = $Datos }
+        foreach ($k in $entries.Keys) {
+            $s = $za.CreateEntry($k).Open()
+            [byte[]] $b = [System.Text.Encoding]::UTF8.GetBytes($entries[$k])
+            try { $s.Write($b, 0, $b.Length) } finally { $s.Dispose() }
+        }
+    } finally { $za.Dispose() }
+}
+# El [L] entero (Invoke-ServiceClose) con un paquete ya armado. Pendiente = reintento.
+function Invoke-T1ServiceClose {
+    param([string] $Root, [string] $Zip, [string] $Url, [switch] $Pendiente, [string] $Token = 'BUENO')
+    $script:t1Zip = $Zip
+    $script:t1Root = $Root
+    $script:t1Out = @()
+    $script:t1Audit = @()
+    $script:t1Profile = $null
+    $script:t1RealPend = ${function:Get-BundlePendienteDeSubir}
+    $script:t1RealUp = ${function:Set-BundleUploadedMarker}
+    if (-not (Save-CrmConfig -Url $Url -Token $Token -OutputRootOverride $Root)) { throw 'no guardo la config' }
+    $null = Set-LastBundleMarker -ZipPath $Zip -OutputRootOverride $Root
+    $script:t1Cfg = Get-CrmConfig -OutputRootOverride $Root
+    function Get-CrmConfig { param([string] $OutputRootOverride = '') $script:t1Cfg }
+    function Test-PctkInteractiveConsole { $true }
+    function Invoke-UninstallToolkit { throw 'el handler lanzo el DESINSTALADOR en el smoke' }
+    function Read-Host { param([string] $Prompt) 'S' }
+    function Write-ActionAudit { param($Action, $Status, $Summary, $Details) $script:t1Audit += ('{0}|{1}|{2}' -f $Action, $Status, $Summary) }
+    function Write-PctkOk { param([string] $Text) $script:t1Out += ('OK ' + $Text) }
+    function Write-PctkHint { param([string] $Text) $script:t1Out += ('HINT ' + $Text) }
+    function Write-PctkWarn { param([string] $Text) $script:t1Out += ('WARN ' + $Text) }
+    function Write-PctkWork { param([string] $Text) }
+    function Set-BundleUploadedMarker { param([string] $OutputRootOverride = '') & $script:t1RealUp -OutputRootOverride $script:t1Root }
+    if ($Pendiente) {
+        function Get-BundlePendienteDeSubir { & $script:t1RealPend -OutputRootOverride $script:t1Root }
+        function Invoke-CloseService { throw 'RE-EMPAQUETO teniendo un paquete sin subir' }
+    } else {
+        function Get-BundlePendienteDeSubir { $null }
+        function Invoke-CloseService { param($MachineProfile) $script:t1Profile = $MachineProfile; [PSCustomObject]@{ Status = 'OK'; ZipPath = $script:t1Zip } }
+    }
+    [bool] $r = Invoke-ServiceClose -MachineProfile ([PSCustomObject]@{ Tier = 'perfil-del-menu' })
+    if ($r) { throw 'Invoke-ServiceClose devolvio $true' }
+    $marker = Get-LastBundleMarker -OutputRootOverride $Root
+    return [PSCustomObject]@{
+        Out = ($script:t1Out -join "`n"); Audit = ($script:t1Audit -join "`n"); Profile = $script:t1Profile
+        Subido = ($null -ne $marker.PSObject.Properties['subido_en'] -and [string] $marker.subido_en -ne '')
+    }
+}
+function Invoke-T1Net {
+    # $NetBody y no $Body: adentro del bloque, $Body es el de Invoke-T1 (scope dinámico) y se llamaría a sí mismo sin fin.
+    param([scriptblock] $NetBody)
+    Invoke-T1 { param($root)
+        $srv = Start-T1Server
+        try { & $NetBody $root $srv } finally { Stop-T1Server $srv }
+    }
+}
+
+Test-SmokeFunction 'DatosService' 'T1 (g) segundo pedido: id devuelto, Authorization, Content-Length = bytes, cuerpo = el del ZIP' {
+    Invoke-T1Net { param($root, $srv)
+        [string] $datos = '{"esquema":2,"pctk":"t","nota":"' + [char]0x00F1 + 'and' + [char]0x00FA + '"}'
+        [string] $zip = Join-Path $root 'zip\pc-t1_cierre_1.zip'
+        New-T1Zip -Path $zip -Datos $datos
+        $r = Invoke-T1ServiceClose -Root $root -Zip $zip -Url $srv.Url
+        if ($r.Profile.Tier -ne 'perfil-del-menu') { throw 'el [L] no le pasa el perfil a Invoke-CloseService' }
+        if ($srv.Cfg.Reqs.Count -ne 2) { throw ('pedidos: {0}' -f $srv.Cfg.Reqs.Count) }
+        $q = $srv.Cfg.Reqs[1]
+        if ($q.Method -ne 'PUT' -or $q.Path -ne '/api/subida/bundles/ID-DEVUELTO/datos') { throw ('{0} {1}' -f $q.Method, $q.Path) }
+        if ($q.Auth -ne 'Bearer BUENO') { throw 'Authorization' }
+        [byte[]] $want = [System.Text.Encoding]::UTF8.GetBytes($datos)
+        if ($q.Type -ne 'application/json') { throw ('Content-Type: ' + $q.Type) }
+        if ($q.Length -ne [string] $want.Length -or $q.Body.Length -ne $want.Length) { throw ('Content-Length {0} / {1} / {2}' -f $q.Length, $q.Body.Length, $want.Length) }
+        if ([Convert]::ToBase64String($q.Body) -ne [Convert]::ToBase64String($want)) { throw 'el cuerpo no es el del ZIP' }
+        if (-not $r.Subido) { throw 'sin marca de subido' }
+        if ($r.Out -notmatch 'OK .*datos del service') { throw ('falta la linea [OK]: ' + $r.Out) }
+        if ($r.Audit -notmatch 'Crm\.Datos\|Success\|HTTP 200') { throw ('audit: ' + $r.Audit) }
+        if ($r.Audit.Contains('BUENO') -or $r.Audit.Contains('nota')) { throw 'el audit lleva token o contenido' }
+    }
+}
+Test-SmokeFunction 'DatosService' 'T1 (h) 404, 500, timeout y corte a mitad: el [L] termina OK y el paquete queda subido' {
+    foreach ($modo in @('404', '500', 'slow', 'cut')) {
+        Invoke-T1Net { param($root, $srv)
+            $srv.Cfg.Datos = $modo
+            [string] $zip = Join-Path $root 'zip\pc-t1_cierre_1.zip'
+            New-T1Zip -Path $zip -Datos '{"esquema":2}'
+            $old = $script:CrmDatosTimeoutSeconds
+            if ($old -ne 20) { throw ('el timeout del segundo pedido es {0}, no 20' -f $old) }
+            try {
+                $script:CrmDatosTimeoutSeconds = 2
+                $sw = [System.Diagnostics.Stopwatch]::StartNew()
+                $r = Invoke-T1ServiceClose -Root $root -Zip $zip -Url $srv.Url
+                if ($modo -eq 'slow' -and $sw.Elapsed.TotalSeconds -gt 4.5) { throw 'no corto por timeout' }
+            } finally { $script:CrmDatosTimeoutSeconds = $old }
+            if ($srv.Cfg.Reqs.Count -ne 2) { throw ('{0}: pedidos {1}' -f $modo, $srv.Cfg.Reqs.Count) }
+            if (-not $r.Subido) { throw ($modo + ': sin marca de subido') }
+            if ($r.Out -notmatch 'OK .*ya esta en el CRM') { throw ($modo + ': el [L] no salio OK: ' + $r.Out) }
+            if ($r.Out -match 'WARN ') { throw ($modo + ': es una pista, no un error: ' + $r.Out) }
+            if ($r.Out -notmatch 'HINT .*datos') { throw ($modo + ': falta la pista') }
+            if ($r.Audit -notmatch 'Crm\.Upload\|Success' -or $r.Audit -notmatch 'Crm\.Datos\|Failed') { throw ($modo + ' audit: ' + $r.Audit) }
+
+            # Y el resultado del ofrecimiento no cambia.
+            function Test-PctkInteractiveConsole { $true }
+            function Write-ActionAudit { param($Action, $Status, $Summary, $Details) }
+            $o = Invoke-CrmUploadOffer -ZipPath $zip -OutputRootOverride $root -YaConfirmado
+            if (-not $o.Ok -or $o.Motivo -ne '') { throw ($modo + ': el segundo pedido cambio el resultado del [L]') }
+        }
+    }
+}
+Test-SmokeFunction 'DatosService' 'T1 (h) duplicado manda los datos; ZIP viejo sin datos.json o mas de 512 KB: un solo pedido, sin error' {
+    Invoke-T1Net { param($root, $srv)
+        $srv.Cfg.Dup = $true
+        [string] $zip = Join-Path $root 'zip\pc-t1_cierre_1.zip'
+        New-T1Zip -Path $zip -Datos '{"esquema":2}'
+        $r = Invoke-T1ServiceClose -Root $root -Zip $zip -Url $srv.Url
+        if ($srv.Cfg.Reqs.Count -ne 2) { throw 'duplicado: no mando los datos' }
+        foreach ($datos in @('', ('{"x":"' + ('a' * 525000) + '"}'))) {
+            $srv.Cfg.Reqs.Clear()
+            [string] $z = Join-Path $root ('zip\pc-t1_cierre_' + [guid]::NewGuid().ToString('N') + '.zip')
+            New-T1Zip -Path $z -Datos $datos
+            $r = Invoke-T1ServiceClose -Root $root -Zip $z -Url $srv.Url
+            if ($srv.Cfg.Reqs.Count -ne 1) { throw ('pedidos: {0}' -f $srv.Cfg.Reqs.Count) }
+            if (-not $r.Subido) { throw 'sin marca' }
+            if ($r.Out -match 'WARN |datos del service') { throw ('no tiene que avisar: ' + $r.Out) }
+        }
+    }
+}
+Test-SmokeFunction 'DatosService' 'T1 (i) reintento de un pendiente: manda los datos de ESE ZIP' {
+    Invoke-T1Net { param($root, $srv)
+        [string] $zip = Join-Path $root 'zip\pc-t1_cierre_pendiente.zip'
+        New-T1Zip -Path $zip -Datos '{"esquema":2,"cual":"el-pendiente"}'
+        New-T1Zip -Path (Join-Path $root 'zip\pc-t1_cierre_otro.zip') -Datos '{"esquema":2,"cual":"otro"}'
+        $r = Invoke-T1ServiceClose -Root $root -Zip $zip -Url $srv.Url -Pendiente
+        if ($srv.Cfg.Reqs.Count -ne 2) { throw ('pedidos: {0}' -f $srv.Cfg.Reqs.Count) }
+        if ([System.Text.Encoding]::UTF8.GetString($srv.Cfg.Reqs[1].Body) -ne '{"esquema":2,"cual":"el-pendiente"}') { throw 'mando otros datos' }
+        if (-not $r.Subido) { throw 'sin marca' }
+    }
+}
+
+# ── #165: el codigo de conexion ───────────────────────────────────────────────
+# El parser exige https; el servidor de prueba es http en localhost. Se sombrea SOLO
+# el parser ("url|token"), el resto del handler corre igual.
+function Invoke-T1Offer {
+    param([string] $Root, [string] $Zip, [string[]] $Answers)
+    $script:t1Answers = New-Object System.Collections.Queue
+    foreach ($a in $Answers) { $script:t1Answers.Enqueue($a) }
+    $script:t1Out = @()
+    function ConvertFrom-CrmConnectionString { param([string] $Text) $p = $Text.Split('|'); [PSCustomObject]@{ Ok = $true; Url = $p[0]; Token = $p[1]; Error = '' } }
+    function Test-PctkInteractiveConsole { $true }
+    function Read-Host { param([string] $Prompt) if ($script:t1Answers.Count -eq 0) { throw ('pregunta de mas: ' + $Prompt) }; $script:t1Answers.Dequeue() }
+    function Write-ActionAudit { param($Action, $Status, $Summary, $Details) }
+    function Write-PctkOk { param([string] $Text) $script:t1Out += $Text }
+    function Write-PctkHint { param([string] $Text) $script:t1Out += $Text }
+    function Write-PctkWarn { param([string] $Text) $script:t1Out += $Text }
+    function Write-PctkWork { param([string] $Text) }
+    $o = Invoke-CrmUploadOffer -ZipPath $Zip -OutputRootOverride $Root -YaConfirmado
+    if ($script:t1Answers.Count -ne 0) { throw ('quedaron respuestas sin preguntar: {0}' -f $script:t1Answers.Count) }
+    return [PSCustomObject]@{ Result = $o; Out = ($script:t1Out -join "`n"); Cfg = (Get-CrmConfig -OutputRootOverride $Root) }
+}
+
+Test-SmokeFunction 'DatosService' '#165 401 con codigo nuevo: no se guarda, se dice lo del CRM y se ofrece otro una sola vez' {
+    Invoke-T1Net { param($root, $srv)
+        [string] $zip = Join-Path $root 'zip\pc-t1_cierre_1.zip'
+        New-T1Zip -Path $zip
+        $r = Invoke-T1Offer -Root $root -Zip $zip -Answers @(($srv.Url + '|MALO'), '')
+        if ($null -ne $r.Cfg -or (Test-Path -LiteralPath (Get-CrmConfigPath -OutputRootOverride $root))) { throw 'guardo un codigo rechazado' }
+        if ($r.Result.Ok) { throw 'Ok' }
+        if ($r.Out -notmatch 'Token de subida invalido') { throw ('no dice lo que contesto el CRM: ' + $r.Out) }
+        if ($r.Out -notmatch 'Llaves de subida') { throw 'no dice de donde sale el codigo' }
+        if ($r.Out -match 'nuevo-token') { throw 'sigue recomendando el script' }
+
+        # El segundo tambien malo: no hay tercera pregunta.
+        $r = Invoke-T1Offer -Root $root -Zip $zip -Answers @(($srv.Url + '|MALO'), ($srv.Url + '|PEOR'))
+        if ($null -ne $r.Cfg) { throw 'guardo el segundo codigo rechazado' }
+
+        # El segundo bueno: se guarda ese.
+        $r = Invoke-T1Offer -Root $root -Zip $zip -Answers @(($srv.Url + '|MALO'), ($srv.Url + '|BUENO'))
+        if (-not $r.Result.Ok -or $r.Cfg.Token -ne 'BUENO') { throw 'el segundo codigo bueno no quedo' }
+    }
+}
+Test-SmokeFunction 'DatosService' '#165 401 con llave guardada: pide otra y la buena la reemplaza' {
+    Invoke-T1Net { param($root, $srv)
+        [string] $zip = Join-Path $root 'zip\pc-t1_cierre_1.zip'
+        New-T1Zip -Path $zip
+        $null = Save-CrmConfig -Url $srv.Url -Token 'VENCIDO' -OutputRootOverride $root
+        $r = Invoke-T1Offer -Root $root -Zip $zip -Answers @('')
+        if ($r.Out -notmatch 'ya no sirve') { throw ('no dice que la llave ya no sirve: ' + $r.Out) }
+        if ($r.Cfg.Token -ne 'VENCIDO') { throw 'Enter no tiene que tocar la config' }
+        $r = Invoke-T1Offer -Root $root -Zip $zip -Answers @(($srv.Url + '|BUENO'))
+        if (-not $r.Result.Ok) { throw ('no subio con la buena: ' + $r.Out) }
+        if ($r.Cfg.Token -ne 'BUENO') { throw 'la buena no reemplazo a la mala' }
+    }
+}
+Test-SmokeFunction 'DatosService' 'T1 el [L] del menu y el paso 10 del guiado llevan el perfil hasta el cierre' {
+    # Si se pierde en el camino, el sobre sale con perfil null y nadie se entera.
+    $script:t1PerfilVisto = $null
+    function Get-BundlePendienteDeSubir { param([string] $OutputRootOverride = '') return $null }
+    function Invoke-CloseService { param([object] $MachineProfile = $null) $script:t1PerfilVisto = $MachineProfile; throw 't1-corte' }
+    function Read-Host { param([string] $Prompt) return '' }
+    function Write-Host { }
+    function Write-ActionAudit { param($Action, $Status, $Summary, $Details) }
+    [PSCustomObject] $perfil = (New-SmokeMenuFixture).Profile
+    [object[]] $paso10 = @((Get-ServiceGuiadoSpec).Pasos | Where-Object { $_.Paso -eq 10 })
+    foreach ($via in @('menu', 'guiado')) {
+        $script:t1PerfilVisto = $null
+        try {
+            if ($via -eq 'menu') { $null = Invoke-MainMenuDispatch -Choice 'L' -MachineProfile $perfil -PassThru }
+            else { $null = & $paso10[0].Accion $perfil }
+        } catch { if ($_.Exception.Message -ne 't1-corte') { throw } }
+        if (-not [object]::ReferenceEquals($script:t1PerfilVisto, $perfil)) { throw ('por {0}, el perfil no llego a Invoke-CloseService' -f $via) }
+    }
+}
+
+Test-SmokeFunction 'DatosService' '#165 sin poder saberlo (sin red) el codigo se guarda' {
+    Invoke-T1 { param($root)
+        [string] $zip = Join-Path $root 'zip\pc-t1_cierre_1.zip'
+        New-T1Zip -Path $zip
+        $r = Invoke-T1Offer -Root $root -Zip $zip -Answers @('http://localhost:1|QUIZAS')
+        if ($null -eq $r.Cfg -or $r.Cfg.Token -ne 'QUIZAS') { throw 'sin red no guardo el codigo' }
+        if ($r.Result.Ok) { throw 'Ok sin red' }
+    }
+}
+
 # ─── VaultUpload: el deposito de la clave de BitLocker en la boveda ──────────
 
 Test-SmokeFunction 'VaultUpload' 'base64url de JWK -> bytes (el alfabeto con - y _)' {

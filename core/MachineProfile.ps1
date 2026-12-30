@@ -584,6 +584,14 @@ function Get-MachineProfile {
         }
     } catch { $win11 = $null }
 
+    # #160 T1: la velocidad REAL de la RAM, de la misma consulta de arriba. La menor
+    # de los modulos que la informan; 0 si no se pudo leer.
+    [int] $ramConfiguredMhz = 0
+    foreach ($rm in $ramModules) {
+        [int] $mhz = [int] $rm.ConfiguredMhz
+        if ($mhz -gt 0 -and ($ramConfiguredMhz -eq 0 -or $mhz -lt $ramConfiguredMhz)) { $ramConfiguredMhz = $mhz }
+    }
+
     return [PSCustomObject]@{
         IsLaptop         = $isLaptop
         RamMB            = $ramMB
@@ -633,6 +641,8 @@ function Get-MachineProfile {
         GpuChecks        = [object[]] $gpuChecks
         # ── #154 (+ #132): veredicto Win11 + alertas + Facts (los datos crudos) ─
         Win11Readiness   = $win11
+        # ── #160 T1 ──────────────────────────────────────────────────────────
+        RamConfiguredMhz = [int] $ramConfiguredMhz
     }
 }
 
