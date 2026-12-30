@@ -90,7 +90,7 @@ function Get-DatosHistorial {
         [Parameter()] [string] $Desde = ''
     )
 
-    $acciones = New-Object System.Collections.Generic.Queue[object]
+    [System.Collections.Generic.Queue[object]] $acciones = New-Object 'System.Collections.Generic.Queue[object]'
     $receta = $null
 
     if (-not [string]::IsNullOrEmpty($Desde) -and (Test-Path -LiteralPath $AuditDir -PathType Container)) {
