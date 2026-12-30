@@ -10568,6 +10568,232 @@ Test-SmokeFunction 'Stamp' 'handler [8] lee el POST con nombre viejo y con nombr
     } finally { Microsoft.PowerShell.Management\Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
+# ─── #160 T0: el antes y el despues son del mismo service ────────────────────
+# Una visita con PRE y sin POST no puede mostrar, guardar ni subir datos del POST
+# de una visita vieja (desde #161 la PC conserva el historial). Todo por los
+# HANDLERS ([5], [8], [L]) con Compare-Snapshot REAL sobre una raiz temporal.
+function New-T0Root {
+    [string] $root = Join-Path ([System.IO.Path]::GetTempPath()) ('pctk-t0-' + [guid]::NewGuid().ToString('N'))
+    foreach ($d in @('output\snapshots', 'output\state', 'output\audit', 'modules', 'zip')) {
+        $null = New-Item -ItemType Directory -Path (Join-Path $root $d) -Force
+    }
+    Set-Content -LiteralPath (Join-Path $root 'output\audit\a.jsonl') -Value '{"Action":"x"}' -Encoding UTF8
+    return $root
+}
+# $Stamp '' = snapshot sin la propiedad Timestamp. $Write = LastWriteTime del archivo.
+function Add-T0Snap {
+    param([string] $Root, [string] $Name, [string] $Cpu, [string] $Stamp, [datetime] $Write)
+    $obj = [ordered]@{
+        ComputerName = 'PC-T0'; CPU = [ordered]@{ Name = $Cpu; Cores = 8; Threads = 16 }; RamTotalGb = 16.0
+        Disks = @(); Volumes = @(); Services = [ordered]@{ RunningCount = 10; BloatRunning = @() }
+        StartupCount = 5; MultipleAvProblem = $false; UptimeHours = 5.0; Battery = $null
+    }
+    if ($Stamp -ne '') { $obj['Timestamp'] = $Stamp }
+    [string] $p = Join-Path $Root ('output\snapshots\' + $Name)
+    ($obj | ConvertTo-Json -Depth 5) | Out-File -LiteralPath $p -Encoding UTF8
+    (Microsoft.PowerShell.Management\Get-Item -LiteralPath $p).LastWriteTime = $Write
+}
+# Visita vieja completa (PRE+POST) y hoy solo PRE.
+function Add-T0StaleHistory {
+    param([string] $Root)
+    Add-T0Snap -Root $Root -Name '2026-06-01_090000_pre.json'  -Cpu 'CPU-PRE-VIEJO'  -Stamp '2026-06-01 09:00:00' -Write ([datetime]'2026-06-01 09:00')
+    Add-T0Snap -Root $Root -Name '2026-06-01_110000_post.json' -Cpu 'CPU-POST-VIEJO' -Stamp '2026-06-01 11:00:00' -Write ([datetime]'2026-06-01 11:00')
+    Add-T0Snap -Root $Root -Name '2026-12-30_090000_pre.json'  -Cpu 'CPU-PRE-HOY'    -Stamp '2026-12-30 09:00:00' -Write ([datetime]'2026-12-30 09:00')
+}
+# Handler del [5].
+function Invoke-T0Compare {
+    param([string] $Root)
+    $script:T0Shown = @()
+    $script:T0Audit = @()
+    $script:T0Warn = @()
+    function Show-SnapshotComparison { param($Diff) $script:T0Shown += $Diff }
+    function Write-ActionAudit { param($Action, $Status, $Summary, $Details) $script:T0Audit += ('{0}|{1}|{2}' -f $Action, $Status, $Summary) }
+    function Write-PctkWarn { $script:T0Warn += ($args -join ' ') }
+    $old = $script:TelemetryModulePath
+    try {
+        $script:TelemetryModulePath = Join-Path $Root 'modules\Telemetry.ps1'
+        Invoke-DiagnosticCompare -MachineProfile ([PSCustomObject]@{ IsLaptop = $false }) | Out-Null
+    } finally { $script:TelemetryModulePath = $old }
+    [string] $last = [string] ($script:T0Audit | Select-Object -Last 1)
+    return [PSCustomObject]@{ Ok = ($last -match '^Snapshot\.Compare\|Success\|'); Audit = $last; Shown = @($script:T0Shown); Warn = ($script:T0Warn -join "`n") }
+}
+# Handler del [8] con New-ClientReport REAL; output\ del repo redirigido al temp.
+function Invoke-T0ClientReport {
+    param([string] $Root)
+    [string] $snapDir = Join-Path $Root 'output\snapshots'
+    [string] $htmlOut = Join-Path $Root 'reporte-cliente.html'
+    $script:T0Hint = @()
+    $realRender = ${function:New-ClientReport}
+    function Test-Path {
+        [CmdletBinding()] param([Parameter(Position = 0)] [string] $Path, [string] $LiteralPath, [string] $PathType)
+        [string] $p = if ($PSBoundParameters.ContainsKey('LiteralPath')) { $LiteralPath } else { $Path }
+        if ($p -match '[\\/]output[\\/](snapshots|reports)$') { return $true }
+        return (Microsoft.PowerShell.Management\Test-Path @PSBoundParameters)
+    }
+    function Get-ChildItem {
+        [CmdletBinding()] param([Parameter(Position = 0)] [string] $Path, [string] $Filter, [switch] $File)
+        if ($Path -match '[\\/]output[\\/]snapshots$') { $PSBoundParameters['Path'] = $snapDir }
+        Microsoft.PowerShell.Management\Get-ChildItem @PSBoundParameters
+    }
+    function Start-Process { param([Parameter(Position = 0)] [string] $FilePath) }
+    function Write-ActionAudit { param($Action, $Status, $Summary, $Details) }
+    function Write-PctkHint { $script:T0Hint += ($args -join ' ') }
+    function New-ClientReport {
+        [CmdletBinding()] param([object] $PostSnapshot, [object] $Compare, [object] $Result, [string] $OutputPath, [switch] $OpenAfter)
+        $PSBoundParameters['OutputPath'] = $htmlOut
+        & $realRender @PSBoundParameters
+    }
+    $old = $script:TelemetryModulePath
+    try {
+        $script:TelemetryModulePath = Join-Path $Root 'modules\Telemetry.ps1'
+        Invoke-ClientReport -MachineProfile ([PSCustomObject]@{ IsLaptop = $false; RamMB = 8192; Tier = 'Mid'; IsHome = $true }) | Out-Null
+    } finally { $script:TelemetryModulePath = $old }
+    if (-not (Microsoft.PowerShell.Management\Test-Path -LiteralPath $htmlOut)) { throw 'el handler [8] no genero el HTML' }
+    return [PSCustomObject]@{ Html = (Get-Content -LiteralPath $htmlOut -Raw -Encoding UTF8); Hint = ($script:T0Hint -join "`n") }
+}
+# Handler del [L]. Devuelve las entradas del ZIP, el score del meta y si quedo compare.json en state.
+function Invoke-T0Close {
+    param([string] $Root)
+    function Start-TelemetryJob { param([string] $Phase) return $null }
+    function Invoke-JobWithProgress { param([object[]] $Jobs, [string] $Activity, [int] $TimeoutSeconds) return @() }
+    function Write-ActionAudit { param($Action, $Status, $Summary, $Details) }
+    $old = $script:TelemetryModulePath
+    try {
+        $script:TelemetryModulePath = Join-Path $Root 'modules\Telemetry.ps1'
+        $r = Invoke-CloseService -OutputRootOverride (Join-Path $Root 'output') -DestDirOverride (Join-Path $Root 'zip') `
+                                 -TimestampOverride '2026-12-30_1200' -AnyDeskConfPaths @((Join-Path $Root 'no-hay.conf'))
+    } finally { $script:TelemetryModulePath = $old }
+    if ($r.Status -ne 'OK') { throw ('[L] Status={0}' -f $r.Status) }
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [string[]] $names = @()
+    [string] $meta = ''
+    $za = [System.IO.Compression.ZipFile]::OpenRead($r.ZipPath)
+    try {
+        $names = @($za.Entries | ForEach-Object { $_.FullName })
+        foreach ($e in $za.Entries) {
+            if ($e.FullName -ne 'bundle-meta.json') { continue }
+            $sr = New-Object System.IO.StreamReader($e.Open())
+            try { $meta = $sr.ReadToEnd() } finally { $sr.Dispose() }
+        }
+    } finally { $za.Dispose() }
+    return [PSCustomObject]@{
+        Names = $names
+        Score = [string] ($meta | ConvertFrom-Json).compare_score
+        Left  = (Test-Path -LiteralPath (Join-Path $Root 'output\state\compare.json'))
+    }
+}
+function Invoke-T0 {
+    param([scriptblock] $Body)
+    $ErrorActionPreference = 'Stop'
+    Set-StrictMode -Version Latest
+    [string] $root = New-T0Root
+    try { & $Body $root } finally { Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+Test-SmokeFunction 'ParPrePost' 'T0 (a) handler [8]: POST de una visita vieja + PRE de hoy -> sin antes/despues y ficha del PRE de hoy' {
+    Invoke-T0 { param($root)
+        Add-T0StaleHistory -Root $root
+        $r = Invoke-T0ClientReport -Root $root
+        if ($r.Html -notmatch 'Comparacion PRE/POST no disponible') { throw 'el panel antes/despues comparo contra un POST viejo' }
+        if ($r.Html -notmatch 'CPU-PRE-HOY') { throw 'la ficha no sale del PRE de hoy' }
+        if ($r.Html -match 'CPU-POST-VIEJO') { throw 'la ficha trae datos del POST viejo' }
+        if ($r.Hint -notmatch 'la ficha del equipo sale del PRE') { throw ('falta el aviso de ficha desde PRE: ' + $r.Hint) }
+    }
+}
+Test-SmokeFunction 'ParPrePost' 'T0 (b) handler [5]: POST de una visita vieja + PRE de hoy -> aviso con fecha y opcion [4], sin diff, audit Failed' {
+    Invoke-T0 { param($root)
+        Add-T0StaleHistory -Root $root
+        $r = Invoke-T0Compare -Root $root
+        if ($r.Shown.Count -ne 0) { throw 'mostro un diff contra un POST viejo' }
+        if ($r.Audit -notmatch '^Snapshot\.Compare\|Failed\|') { throw ('audit: ' + $r.Audit) }
+        foreach ($want in @('service anterior', '2026-06-01 11:00:00', '[4]')) {
+            if (-not $r.Warn.Contains($want)) { throw ("el aviso no dice '$want': " + $r.Warn) }
+        }
+    }
+}
+Test-SmokeFunction 'ParPrePost' 'T0 (c) handler [L]: POST viejo + PRE de hoy -> score N/A, sin compare.json viejo en state ni en el ZIP' {
+    Invoke-T0 { param($root)
+        Add-T0StaleHistory -Root $root
+        Set-Content -LiteralPath (Join-Path $root 'output\state\compare.json') -Value '{"Score":5,"ScoreMax":6}' -Encoding UTF8
+        $r = Invoke-T0Close -Root $root
+        if ($r.Score -ne 'N/A') { throw ('compare_score={0}' -f $r.Score) }
+        if (@($r.Names | Where-Object { $_ -match 'compare\.json$' }).Count -ne 0) { throw 'el ZIP lleva compare.json sin par valido' }
+        if ($r.Left) { throw 'quedo en state el compare.json de la visita anterior' }
+    }
+}
+Test-SmokeFunction 'ParPrePost' 'T0 (d) handler [5]: Timestamp manda sobre LastWriteTime (carpeta copiada); sin o ilegible -> LastWriteTime; mismo segundo vale' {
+    Invoke-T0 { param($root)
+        $cases = @(
+            @{ N = 'Timestamp viejo, archivo nuevo';  Pre = '2026-12-30 09:00:00'; PreW = '2026-12-30 09:00'; Post = '2026-06-01 11:00:00'; PostW = '2026-12-30 10:00'; Ok = $false }
+            @{ N = 'Timestamp nuevo, archivo viejo';  Pre = '2026-12-30 09:00:00'; PreW = '2026-12-30 10:00'; Post = '2026-12-30 11:00:00'; PostW = '2026-12-30 08:00'; Ok = $true }
+            @{ N = 'sin Timestamp, POST mas viejo';   Pre = '';                    PreW = '2026-12-30 09:00'; Post = '2026-12-30 11:00:00'; PostW = '2026-06-01 11:00'; Ok = $false }
+            @{ N = 'sin Timestamp, POST mas nuevo';   Pre = '2026-12-30 09:00:00'; PreW = '2026-12-30 09:00'; Post = '';                    PostW = '2026-12-30 11:00'; Ok = $true }
+            @{ N = 'Timestamp ilegible, POST viejo';  Pre = '2026-12-30 09:00:00'; PreW = '2026-12-30 09:00'; Post = '30/12/2026 11:00';    PostW = '2026-06-01 11:00'; Ok = $false }
+            @{ N = 'mismo segundo';                   Pre = '2026-12-30 09:00:00'; PreW = '2026-12-30 09:00'; Post = '2026-12-30 09:00:00'; PostW = '2026-12-30 08:00'; Ok = $true }
+        )
+        foreach ($c in $cases) {
+            Add-T0Snap -Root $root -Name 'x_pre.json'  -Cpu 'A' -Stamp $c.Pre  -Write ([datetime]$c.PreW)
+            Add-T0Snap -Root $root -Name 'x_post.json' -Cpu 'B' -Stamp $c.Post -Write ([datetime]$c.PostW)
+            $r = Invoke-T0Compare -Root $root
+            if ($r.Ok -ne $c.Ok) { throw ('{0}: Ok={1}, esperado {2} ({3})' -f $c.N, $r.Ok, $c.Ok, $r.Audit) }
+        }
+    }
+}
+Test-SmokeFunction 'ParPrePost' 'T0 handler [8]: la ficha sale del mas nuevo por Timestamp, no por LastWriteTime' {
+    Invoke-T0 { param($root)
+        Add-T0Snap -Root $root -Name 'x_pre.json'  -Cpu 'CPU-PRE-HOY'    -Stamp '2026-12-30 09:00:00' -Write ([datetime]'2026-12-30 09:00')
+        Add-T0Snap -Root $root -Name 'x_post.json' -Cpu 'CPU-POST-VIEJO' -Stamp '2026-06-01 11:00:00' -Write ([datetime]'2026-12-30 10:00')
+        $r = Invoke-T0ClientReport -Root $root
+        if ($r.Html -notmatch 'CPU-PRE-HOY' -or $r.Html -match 'CPU-POST-VIEJO') { throw 'la ficha siguio la fecha del archivo y no el Timestamp' }
+    }
+}
+Test-SmokeFunction 'ParPrePost' 'T0 PRE y POST de hoy sobre historial viejo -> compara los de hoy (handlers [5], [8], [L])' {
+    Invoke-T0 { param($root)
+        Add-T0StaleHistory -Root $root
+        Add-T0Snap -Root $root -Name '2026-12-30_110000_post.json' -Cpu 'CPU-POST-HOY' -Stamp '2026-12-30 11:00:00' -Write ([datetime]'2026-12-30 11:00')
+        $r = Invoke-T0Compare -Root $root
+        if (-not $r.Ok -or $r.Shown.Count -ne 1) { throw ('el [5] no comparo: ' + $r.Audit) }
+        if ($r.Shown[0].PreFile -ne '2026-12-30_090000_pre.json' -or $r.Shown[0].PostFile -ne '2026-12-30_110000_post.json') {
+            throw ('par equivocado: {0} / {1}' -f $r.Shown[0].PreFile, $r.Shown[0].PostFile)
+        }
+        $h = Invoke-T0ClientReport -Root $root
+        if ($h.Html -match 'Comparacion PRE/POST no disponible') { throw 'el [8] no muestra el antes/despues de hoy' }
+        if ($h.Html -notmatch 'CPU-POST-HOY') { throw 'la ficha no sale del POST de hoy' }
+        $z = Invoke-T0Close -Root $root
+        if ($z.Score -notmatch '^\d/6$') { throw ('compare_score={0}' -f $z.Score) }
+        if (@($z.Names | Where-Object { $_ -match 'compare\.json$' }).Count -ne 1 -or -not $z.Left) { throw 'falta compare.json con par valido' }
+    }
+}
+Test-SmokeFunction 'ParPrePost' 'T0 solo PRE, solo POST y carpeta vacia -> como hoy' {
+    Invoke-T0 { param($root)
+        $r = Invoke-T0Compare -Root $root
+        if ($r.Ok -or $r.Warn -notmatch 'No se encontro snapshot PRE.*\[3\]') { throw ('vacia: ' + $r.Warn) }
+        $h = Invoke-T0ClientReport -Root $root
+        if ($h.Html -notmatch 'Informacion del equipo no disponible') { throw 'vacia: el [8] invento una ficha' }
+
+        Add-T0Snap -Root $root -Name 'x_pre.json' -Cpu 'CPU-SOLO-PRE' -Stamp '2026-12-30 09:00:00' -Write ([datetime]'2026-12-30 09:00')
+        $r = Invoke-T0Compare -Root $root
+        if ($r.Ok -or $r.Warn -notmatch 'No se encontro snapshot POST.*\[4\]') { throw ('solo PRE: ' + $r.Warn) }
+        $h = Invoke-T0ClientReport -Root $root
+        if ($h.Html -notmatch 'CPU-SOLO-PRE' -or $h.Hint -notmatch 'Sin snapshot POST') { throw 'solo PRE: ficha o aviso' }
+
+        Remove-Item -LiteralPath (Join-Path $root 'output\snapshots\x_pre.json') -Force
+        Add-T0Snap -Root $root -Name 'x_post.json' -Cpu 'CPU-SOLO-POST' -Stamp '2026-12-30 11:00:00' -Write ([datetime]'2026-12-30 11:00')
+        $r = Invoke-T0Compare -Root $root
+        if ($r.Ok -or $r.Warn -notmatch 'No se encontro snapshot PRE') { throw ('solo POST: ' + $r.Warn) }
+        $h = Invoke-T0ClientReport -Root $root
+        if ($h.Html -notmatch 'CPU-SOLO-POST' -or $h.Hint -match 'sale del PRE') { throw 'solo POST: ficha o aviso' }
+    }
+}
+Test-SmokeFunction 'ParPrePost' 'T0 rutas explicitas -> Compare-Snapshot no valida fechas' {
+    Invoke-T0 { param($root)
+        Add-T0StaleHistory -Root $root
+        [string] $s = Join-Path $root 'output\snapshots'
+        $d = Compare-Snapshot -PrePath (Join-Path $s '2026-12-30_090000_pre.json') -PostPath (Join-Path $s '2026-06-01_110000_post.json')
+        if ($d.PostFile -ne '2026-06-01_110000_post.json') { throw ('PostFile={0}' -f $d.PostFile) }
+    }
+}
+
 Test-SmokeFunction 'Stamp' 'MedicionFps Get-FpsBatches: lotes con dir viejo (yyyyMMdd-HHmmss_) y nuevo (yyyy-MM-dd_HHmm_) conviven, ordenados por CreatedAt del JSON' {
     $ErrorActionPreference = 'Stop'
     Set-StrictMode -Version Latest
