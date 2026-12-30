@@ -56,6 +56,18 @@ if (-not `$deleted) {
 WriteLog ('Deleted     : ' + `$deleted + ' (intentos: ' + `$attempt + ')')
 if (`$lastErr) { WriteLog ('UltimoError : ' + `$lastErr) }
 
+# Carpetas hermanas que puede dejar una actualizacion cortada (Launch.ps1)
+if (Test-Path -LiteralPath '$InstallRoot.nueva') {
+    Remove-Item -LiteralPath '$InstallRoot.nueva' -Recurse -Force -ErrorAction SilentlyContinue
+}
+if (Test-Path -LiteralPath '$InstallRoot.anterior') {
+    if (Test-Path -LiteralPath '$InstallRoot.anterior\output') {
+        WriteLog 'Se conserva $InstallRoot.anterior : tiene datos en output\ sin recuperar'
+    } else {
+        Remove-Item -LiteralPath '$InstallRoot.anterior' -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
 # Borrar artefactos temporales PCTk-*
 Get-ChildItem -Path `$env:TEMP -Filter 'PCTk-*' -ErrorAction SilentlyContinue |
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
