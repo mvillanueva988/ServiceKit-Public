@@ -7072,6 +7072,372 @@ Test-SmokeFunction 'Apps' '#52: Invoke-ActionApps completo con el job REAL (hand
     Invoke-ActionApps -MachineProfile ([PSCustomObject]@{ Dummy = $true })
 }
 
+# ─── #154 (+ #132): ¿apto Win11, con parches, ESU? + CPPC en Ryzen ────────────
+# Funcion pura (la matriz del contrato), handler del relevo (Get-MachineProfile con
+# TODO el borde sombreado), handler del [8] con snapshot nuevo y viejo, el job real
+# de telemetria (T-N1: el lector tiene que estar al alcance del job) y un guard de
+# solo lectura por AST. Regla dura: sin admin = 'sin acceso', NUNCA false.
+$script:W11Today = [datetime]::new(2026, 12, 9)
+function New-W11Facts {
+    param([hashtable] $Over = @{})
+    $f = [ordered]@{
+        ProductName = 'Windows 10 Pro'; EditionId = 'Professional'; DisplayVersion = '22H2'; Build = 19045; Ubr = 6456
+        WindowsVersion = 'Windows 10'; Elevated = $true; FirmwareType = 'UEFI'; SecureBoot = 'si'; SecureBootSource = 'registro'
+        TpmPresent = 'si'; TpmEnabled = 'si'; TpmActivated = 'si'; TpmSpecVersion = '2.0, 0, 1.59'
+        RamGb = 8.0; SystemDiskGb = 238.47; CpuName = 'Intel(R) Core(TM) i5-8250U CPU @ 1.60GHz'
+        PxHlpa64 = 'no está'; AmdProcessorPackage = 'no aplica'
+    }
+    foreach ($k in @($Over.Keys)) { $f[$k] = $Over[$k] }
+    return [PSCustomObject] $f
+}
+function Get-W11Verdict { param([hashtable] $Over = @{}) return (Get-Win11ReadinessVerdict -Facts (New-W11Facts $Over) -Today $script:W11Today) }
+function Get-W11Alert { param([object] $Verdict, [string] $Id) return @(@($Verdict.Alertas) | Where-Object { [string] $_.Id -eq $Id }) }
+$script:W11Home24H2 = @{ ProductName = 'Windows 10 Home'; EditionId = 'Core'; DisplayVersion = '24H2'; Build = 26100; WindowsVersion = 'Windows 11' }
+$script:W11RyzenHome25H2 = @{ ProductName = 'Windows 10 Home'; EditionId = 'Core'; DisplayVersion = '25H2'; Build = 26200; WindowsVersion = 'Windows 11'; CpuName = 'AMD Ryzen 7 5800H with Radeon Graphics' }
+
+Test-SmokeFunction 'Win11Readiness' 'veredicto: apto; apto con BIOS por TPM apagado, TPM no visible (fTPM/PTT) y Secure Boot apagado con UEFI' {
+    $v = Get-W11Verdict
+    if ([string] $v.Veredicto -ne 'apto') { throw ('base: esperaba apto; got {0} ({1})' -f $v.Veredicto, $v.Motivo) }
+    foreach ($case in @(
+            @{ Over = @{ TpmEnabled = 'no' }; Pat = 'TPM' },
+            @{ Over = @{ TpmActivated = 'no' }; Pat = 'TPM' },
+            @{ Over = @{ TpmPresent = 'no'; TpmEnabled = 'no'; TpmActivated = 'no'; TpmSpecVersion = '' }; Pat = 'fTPM' },
+            @{ Over = @{ SecureBoot = 'no' }; Pat = 'Secure Boot' })) {
+        $v = Get-W11Verdict $case.Over
+        if ([string] $v.Veredicto -ne 'apto con BIOS') { throw ('{0}: esperaba apto con BIOS; got {1} ({2})' -f (@($case.Over.Keys) -join ','), $v.Veredicto, $v.Motivo) }
+        if ([string] $v.Motivo -notmatch $case.Pat) { throw ('apto con BIOS sin decir que activar ({0}): {1}' -f $case.Pat, $v.Motivo) }
+    }
+}
+
+Test-SmokeFunction 'Win11Readiness' 'veredicto: no apto por Legacy, RAM, disco, TPM 1.2 y CPU vieja (con motivo); CPU dudosa da "no se pudo determinar", nunca "no apto"' {
+    foreach ($case in @(
+            @{ Over = @{ FirmwareType = 'Legacy'; SecureBoot = 'no' }; Pat = 'Legacy' },
+            @{ Over = @{ RamGb = 2.0 }; Pat = 'RAM' },
+            @{ Over = @{ SystemDiskGb = 29.12 }; Pat = 'disco' },
+            @{ Over = @{ TpmSpecVersion = '1.2, 2, 3' }; Pat = 'TPM 1\.2' },
+            @{ Over = @{ CpuName = 'Intel(R) Core(TM) i5-4590 CPU @ 3.30GHz' }; Pat = 'CPU.*heurística' })) {
+        $v = Get-W11Verdict $case.Over
+        if ([string] $v.Veredicto -ne 'no apto') { throw ('{0}: esperaba no apto; got {1} ({2})' -f (@($case.Over.Keys) -join ','), $v.Veredicto, $v.Motivo) }
+        if ([string] $v.Motivo -notmatch $case.Pat) { throw ('no apto sin el motivo "{0}": {1}' -f $case.Pat, $v.Motivo) }
+    }
+    $v = Get-W11Verdict @{ CpuName = 'Intel(R) Core(TM) i5-7200U CPU @ 2.50GHz' }
+    if ([string] $v.Veredicto -ne 'no se pudo determinar' -or [string] $v.Motivo -notmatch 'CPU') { throw ('CPU dudosa (7.a gen): esperaba "no se pudo determinar" por CPU; got {0} ({1})' -f $v.Veredicto, $v.Motivo) }
+}
+
+Test-SmokeFunction 'Win11Readiness' 'heuristica de CPU: Intel 8.a gen+ y Ryzen 2000+ ok; viejas no; dudosas verificar (la lista de MS no se hardcodea)' {
+    $want = [ordered]@{
+        'Intel(R) Core(TM) i7-8550U CPU @ 1.80GHz'          = 'ok'
+        'Intel(R) Core(TM) i5-1035G1 CPU @ 1.00GHz'         = 'ok'
+        'Intel(R) Core(TM) i5-10400F CPU @ 2.90GHz'         = 'ok'
+        '11th Gen Intel(R) Core(TM) i5-1135G7 @ 2.40GHz'    = 'ok'
+        '12th Gen Intel(R) Core(TM) i5-12400F'              = 'ok'
+        'Intel(R) Core(TM) Ultra 7 155H'                    = 'ok'
+        'Intel(R) Core(TM) 7 150U'                          = 'ok'
+        'AMD Ryzen 5 3500U with Radeon Vega Mobile Gfx'     = 'ok'
+        'AMD Ryzen 7 5800H with Radeon Graphics'            = 'ok'
+        'AMD Ryzen 3 2200G with Radeon Vega Graphics'       = 'ok'
+        'AMD Ryzen 5 PRO 4650G with Radeon Graphics'        = 'ok'
+        'AMD Ryzen Threadripper 2950X 16-Core Processor'    = 'ok'
+        'AMD Ryzen AI 9 HX 370 w/ Radeon 890M'              = 'ok'
+        'AMD Ryzen 5 1600 Six-Core Processor'               = 'no'
+        'Intel(R) Core(TM) i5-4590 CPU @ 3.30GHz'           = 'no'
+        'Intel(R) Core(TM) i3-2120 CPU @ 3.30GHz'           = 'no'
+        'Intel(R) Core(TM) i5 CPU       M 520  @ 2.40GHz'   = 'no'
+        'Intel(R) Core(TM)2 Duo CPU     E7500  @ 2.93GHz'   = 'no'
+        'AMD FX(tm)-8350 Eight-Core Processor'              = 'no'
+        'AMD A6-9225 RADEON R4, 5 COMPUTE CORES 2C+3G'      = 'no'
+        'Intel(R) Core(TM) i5-7200U CPU @ 2.50GHz'          = 'verificar'
+        'Intel(R) Celeron(R) N4020 CPU @ 1.10GHz'           = 'verificar'
+        'Intel(R) Pentium(R) Gold G5400 CPU @ 3.70GHz'      = 'verificar'
+        'AMD Athlon Silver 3050U with Radeon Graphics'      = 'verificar'
+        'Snapdragon (TM) 7c @ 2.40 GHz'                     = 'verificar'
+    }
+    foreach ($name in @($want.Keys)) {
+        $h = Get-Win11CpuHeuristic -CpuName $name
+        if ([string] $h.Estado -ne [string] $want[$name]) { throw ('{0}: esperaba {1}; got {2} ({3})' -f $name, $want[$name], $h.Estado, $h.Detalle) }
+    }
+}
+
+Test-SmokeFunction 'Win11Readiness' 'veredicto sin admin: TPM "sin acceso" da "no se pudo determinar" (que falto), nunca "no apto" ni false' {
+    $v = Get-W11Verdict @{ Elevated = $false; TpmPresent = 'sin acceso'; TpmEnabled = 'sin acceso'; TpmActivated = 'sin acceso'; TpmSpecVersion = 'sin acceso' }
+    if ([string] $v.Veredicto -ne 'no se pudo determinar') { throw ('esperaba "no se pudo determinar"; got {0} ({1})' -f $v.Veredicto, $v.Motivo) }
+    if ([string] $v.Motivo -notmatch 'TPM' -or [string] $v.Motivo -notmatch 'sin acceso') { throw ('el motivo no dice que falto el TPM por permisos: {0}' -f $v.Motivo) }
+    [object[]] $tpm = @(@($v.Items) | Where-Object { [string] $_.Id -eq 'TPM' })
+    if ($tpm.Count -ne 1 -or [string] $tpm[0].Estado -ne 'sin acceso') { throw ('item TPM: esperaba Estado "sin acceso"; got {0}' -f (@($tpm | ForEach-Object { $_.Estado }) -join ',')) }
+}
+
+Test-SmokeFunction 'Win11Readiness' 'parches: 24H2 Home -> 26H2; 24H2 Enterprise sin alerta; Win10 22H2 -> ESU; Win10 21H2 -> sin ESU; LTSC sin alerta' {
+    $v = Get-W11Verdict $script:W11Home24H2
+    [object[]] $a = @(Get-W11Alert $v '24H2')
+    if ($a.Count -ne 1) { throw ('24H2 Home: esperaba 1 alerta 24H2; got {0}' -f $a.Count) }
+    if ([string] $a[0].Texto -notmatch '24H2 sin parches desde el 13-10-2026: pasar a 26H2 \(enablement package, un reinicio\)') { throw ('texto 24H2: {0}' -f $a[0].Texto) }
+    if ([string] $a[0].Cliente -notmatch '26H2' -or [string] $a[0].Cliente -match 'enablement') { throw ('texto 24H2 al cliente (sin jerga): {0}' -f $a[0].Cliente) }
+    $ent = @{} + $script:W11Home24H2; $ent['EditionId'] = 'Enterprise'; $ent['ProductName'] = 'Windows 10 Enterprise'
+    if (@(Get-W11Alert (Get-W11Verdict $ent) '24H2').Count -ne 0) { throw '24H2 Enterprise sigue con parches hasta 2027: no debe alertar' }
+    $a = @(Get-W11Alert (Get-W11Verdict) 'ESU')
+    if ($a.Count -ne 1 -or [string] $a[0].Texto -notmatch 'ESU de consumidor hasta el 12-10-2027; la inscripción no se puede leer desde PCTk: verificar en Configuración > Windows Update') { throw ('Win10 22H2 ESU: {0}' -f (@($a | ForEach-Object { $_.Texto }) -join ' | ')) }
+    $a = @(Get-W11Alert (Get-W11Verdict @{ Build = 19044; DisplayVersion = '21H2' }) 'SinEsu')
+    if ($a.Count -ne 1 -or [string] $a[0].Texto -notmatch 'sin ESU posible') { throw ('Win10 21H2: {0}' -f (@($a | ForEach-Object { $_.Texto }) -join ' | ')) }
+    $ltsc = Get-W11Verdict @{ Build = 19044; DisplayVersion = '21H2'; EditionId = 'EnterpriseS'; ProductName = 'Windows 10 Enterprise LTSC 2021' }
+    if (@($ltsc.Alertas | Where-Object { [string] $_.Id -in @('ESU', 'SinEsu') }).Count -ne 0) { throw 'LTSC tiene ciclo propio: "sin ESU posible" seria falso' }
+}
+
+Test-SmokeFunction 'Win11Readiness' 'PxHlpa64: 3.1.16 -> alerta VBS/HVCI (solo operador); 3.1.17 y ausente -> nada' {
+    [object[]] $a = @(Get-W11Alert (Get-W11Verdict @{ PxHlpa64 = '3.1.16.0' }) 'PxHlpa64')
+    if ($a.Count -ne 1) { throw ('3.1.16: esperaba 1 alerta; got {0}' -f $a.Count) }
+    if ([string] $a[0].Texto -notmatch 'con VBS/HVCI no arranca: actualizar antes de pasar de versión o prender HVCI') { throw ('texto PxHlpa64: {0}' -f $a[0].Texto) }
+    if (-not [string]::IsNullOrEmpty([string] $a[0].Cliente)) { throw 'PxHlpa64 es jerga de operador: no va al papel' }
+    if (@(Get-W11Alert (Get-W11Verdict @{ PxHlpa64 = '3.1.17.0' }) 'PxHlpa64').Count -ne 0) { throw '3.1.17 no esta afectado: no debe alertar' }
+    if (@(Get-W11Alert (Get-W11Verdict) 'PxHlpa64').Count -ne 0) { throw 'sin el driver no hay alerta' }
+}
+
+Test-SmokeFunction 'Win11Readiness' 'CPPC (#132): Ryzen+Win11 sin paquete o < 7.0.3.5 -> verificar; 8.x nada; Intel no aplica; nunca al papel' {
+    foreach ($pkg in @('no está', '7.0.3.4')) {
+        $o = @{} + $script:W11RyzenHome25H2; $o['AmdProcessorPackage'] = $pkg
+        $v = Get-W11Verdict $o
+        [object[]] $a = @(Get-W11Alert $v 'Cppc')
+        if ($a.Count -ne 1 -or [string] $a[0].Nivel -ne 'verificar') { throw ('Ryzen con paquete "{0}": esperaba 1 alerta verificar; got {1}' -f $pkg, $a.Count) }
+        if ([string] $a[0].Texto -notmatch 'instalar el chipset driver de AMD') { throw ('texto CPPC: {0}' -f $a[0].Texto) }
+        if (-not [string]::IsNullOrEmpty([string] $a[0].Cliente)) { throw 'CPPC es jerga de operador: no va al papel' }
+        if ([string] $v.Cppc -ne $pkg) { throw ('Cppc: esperaba "{0}"; got "{1}"' -f $pkg, $v.Cppc) }
+        foreach ($r in @(Get-Win11ReadinessClientRows -Verdict $v)) { if ([string] $r.Value -match 'AMD|chipset|CPPC|Processor') { throw ('el papel menciona CPPC: {0}' -f $r.Value) } }
+    }
+    $o = @{} + $script:W11RyzenHome25H2; $o['AmdProcessorPackage'] = '8.0.0.13'
+    $v = Get-W11Verdict $o
+    if (@(Get-W11Alert $v 'Cppc').Count -ne 0 -or [string] $v.Cppc -ne '8.0.0.13') { throw ('8.0.0.13 no debe alertar e informa la version; got Cppc={0}' -f $v.Cppc) }
+    $o = @{} + $script:W11RyzenHome25H2; $o['CpuName'] = '12th Gen Intel(R) Core(TM) i5-12400F'; $o['AmdProcessorPackage'] = 'no está'
+    $v = Get-W11Verdict $o
+    if ([string] $v.Cppc -ne 'no aplica' -or @(Get-W11Alert $v 'Cppc').Count -ne 0) { throw ('Intel: CPPC no aplica; got {0}' -f $v.Cppc) }
+}
+
+# ── handler del relevo: Get-MachineProfile con TODO el borde sombreado ──
+$script:W11OsWin10       = @{ ProductName = 'Windows 10 Pro';  EditionID = 'Professional'; DisplayVersion = '22H2'; CurrentBuild = '19045'; UBR = 6456 }
+$script:W11OsWin11Home24 = @{ ProductName = 'Windows 10 Home'; EditionID = 'Core';         DisplayVersion = '24H2'; CurrentBuild = '26100'; UBR = 4061 }
+$script:W11OsWin11Home25 = @{ ProductName = 'Windows 10 Home'; EditionID = 'Core';         DisplayVersion = '25H2'; CurrentBuild = '26200'; UBR = 7019 }
+$script:W11TpmOk = [PSCustomObject]@{ IsEnabled_InitialValue = $true; IsActivated_InitialValue = $true; IsOwned_InitialValue = $true; SpecVersion = '2.0, 0, 1.59' }
+function Invoke-W11ProfileHarness {
+    param(
+        [hashtable] $Os,
+        [string] $Cpu = 'Intel(R) Core(TM) i5-8250U CPU @ 1.60GHz',
+        [string] $Firmware = 'UEFI',
+        [bool] $Elevated = $true,
+        [int] $SecureBoot = 1,
+        [object] $Tpm = $script:W11TpmOk,
+        [object[]] $AmdPackages = @(),
+        [string] $PxVersion = ''
+    )
+    $ErrorActionPreference = 'Stop'
+    Set-StrictMode -Version Latest
+    $script:W11H = @{
+        Os = $Os; Fw = $Firmware; Elevated = $Elevated; Sb = $SecureBoot; Amd = $AmdPackages; Px = $PxVersion
+        TpmQueried = 0; AmdQueried = 0; ConfirmCalled = 0
+        Cim = @{
+            'Win32_ComputerSystem' = [PSCustomObject]@{ Manufacturer = 'LENOVO'; Model = '82K2'; TotalPhysicalMemory = [long](15.4GB); PCSystemType = 2; SystemSKUNumber = ''; SystemFamily = 'IdeaPad Gaming 3 15ACH6' }
+            'Win32_BIOS'           = [PSCustomObject]@{ SerialNumber = 'PF2ABCDE'; Manufacturer = 'LENOVO'; SMBIOSBIOSVersion = 'H3CN32WW'; Version = 'LENOVO - 1' }
+            'Win32_Processor'      = [PSCustomObject]@{ Name = $Cpu; NumberOfCores = 8; NumberOfLogicalProcessors = 16 }
+            'Win32_PhysicalMemory' = @(
+                [PSCustomObject]@{ Capacity = [long](8GB); Speed = 3200; ConfiguredClockSpeed = 3200; BankLabel = 'BANK 0'; DeviceLocator = 'DIMM 0' }
+                [PSCustomObject]@{ Capacity = [long](8GB); Speed = 3200; ConfiguredClockSpeed = 3200; BankLabel = 'BANK 1'; DeviceLocator = 'DIMM 1' }
+            )
+            'Win32_LogicalDisk'    = [PSCustomObject]@{ DeviceID = 'C:'; Size = [long](476GB) }
+            'Win32_Tpm'            = $Tpm
+        }
+    }
+    function Get-CimInstance {
+        param([string] $ClassName, [string] $Namespace, [string] $Filter, $OperationTimeoutSec, $ErrorAction)
+        if ($ClassName -eq 'Win32_Tpm') { $script:W11H['TpmQueried'] = [int] $script:W11H['TpmQueried'] + 1 }
+        if (-not $script:W11H.Cim.ContainsKey($ClassName)) { throw ('fixture faltante: {0}' -f $ClassName) }
+        return $script:W11H.Cim[$ClassName]
+    }
+    function Get-ItemProperty {
+        param($Path, $Name, $ErrorAction)
+        [string] $p = [string] $Path
+        if ($p -like '*\Windows NT\CurrentVersion') { return [PSCustomObject] $script:W11H.Os }
+        if ($p -like '*\SecureBoot\State') { return [PSCustomObject]@{ UEFISecureBootEnabled = [int] $script:W11H.Sb } }
+        return $null
+    }
+    function Get-PctkFirmwareType { return [string] $script:W11H.Fw }
+    function Test-WindowsReadinessElevated { return [bool] $script:W11H.Elevated }
+    function Confirm-SecureBootUEFI {
+        [CmdletBinding()] param()
+        $script:W11H['ConfirmCalled'] = [int] $script:W11H['ConfirmCalled'] + 1
+        return ([int] $script:W11H.Sb -eq 1)
+    }
+    function Get-ProvisioningPackage {
+        [CmdletBinding()] param([switch] $AllInstalledPackages)
+        $script:W11H['AmdQueried'] = [int] $script:W11H['AmdQueried'] + 1
+        foreach ($p in @($script:W11H.Amd)) { $p }
+    }
+    function Get-Item {
+        [CmdletBinding()] param([Parameter(Position = 0)] [string] $Path, [string] $LiteralPath)
+        [string] $p = $Path
+        if ($PSBoundParameters.ContainsKey('LiteralPath')) { $p = $LiteralPath }
+        if ($p -match 'PxHlpa64\.sys$') {
+            if ([string]::IsNullOrEmpty([string] $script:W11H.Px)) { throw [System.Management.Automation.ItemNotFoundException]::new('no existe PxHlpa64.sys') }
+            [int[]] $pv = @(([string] $script:W11H.Px).Split('.') | ForEach-Object { [int] $_ })
+            return [PSCustomObject]@{ FullName = $p; VersionInfo = [PSCustomObject]@{ FileMajorPart = $pv[0]; FileMinorPart = $pv[1]; FileBuildPart = $pv[2]; FilePrivatePart = $pv[3]; FileVersion = [string] $script:W11H.Px } }
+        }
+        return (Microsoft.PowerShell.Management\Get-Item @PSBoundParameters)
+    }
+    return (Get-MachineProfile)
+}
+
+Test-SmokeFunction 'Win11Readiness' 'handler del relevo: Get-MachineProfile (borde sombreado, StrictMode) -> Win10 22H2 apto + ESU en Advisories y en el banner' {
+    $mp = Invoke-W11ProfileHarness -Os $script:W11OsWin10
+    if ($null -eq $mp.PSObject.Properties['Win11Readiness'] -or $null -eq $mp.Win11Readiness) { throw 'el perfil no expone Win11Readiness' }
+    $w = $mp.Win11Readiness
+    if ([string] $w.Veredicto -ne 'apto') { throw ('esperaba apto; got {0} ({1})' -f $w.Veredicto, $w.Motivo) }
+    if ([string] $w.Facts.SecureBootSource -ne 'Confirm-SecureBootUEFI') { throw ('con admin el Secure Boot se confirma con Confirm-SecureBootUEFI; got {0}' -f $w.Facts.SecureBootSource) }
+    if ([double] $w.Facts.RamGb -ne 16) { throw ('la RAM sale de los modulos instalados (16 GB); got {0}' -f $w.Facts.RamGb) }
+    [string[]] $adv = @($mp.Advisories)
+    foreach ($pat in @('^Win11: apto$', 'ESU de consumidor .*12-10-2027')) {
+        if (@($adv | Where-Object { $_ -match $pat }).Count -ne 1) { throw ('Advisories sin "{0}": {1}' -f $pat, ($adv -join ' | ')) }
+    }
+    $script:W11Warns = [System.Collections.Generic.List[string]]::new()
+    function Write-PctkMachineBanner { param([object[]] $Rows, [string] $Tier, [string] $VmLine = '') }
+    function Write-PctkWarn { param([string] $Message) $script:W11Warns.Add($Message) }
+    function Get-PctkBannerCim { return [PSCustomObject]@{ Os = $null; Cpu = $null } }
+    function Get-ServiceState { return $null }
+    Show-MachineBanner -MachineProfile $mp
+    if (@($script:W11Warns | Where-Object { $_ -match '\[HW\] Win11: apto' }).Count -ne 1) { throw ('el banner no muestra el veredicto: {0}' -f ($script:W11Warns -join ' | ')) }
+}
+
+Test-SmokeFunction 'Win11Readiness' 'handler del relevo SIN admin: TPM "sin acceso" (nunca false), no consulta Win32_Tpm ni Confirm-SecureBootUEFI, veredicto "no se pudo determinar"' {
+    $mp = Invoke-W11ProfileHarness -Os $script:W11OsWin10 -Elevated $false
+    $f = $mp.Win11Readiness.Facts
+    foreach ($k in @('TpmPresent', 'TpmEnabled', 'TpmActivated', 'TpmSpecVersion')) {
+        [object] $val = $f.PSObject.Properties[$k].Value
+        if ($val -isnot [string] -or $val -ne 'sin acceso') { throw ('sin admin {0} tiene que ser "sin acceso" (nunca false/no); got "{1}"' -f $k, $val) }
+    }
+    if ([int] $script:W11H['TpmQueried'] -ne 0) { throw 'sin admin se consulto Win32_Tpm (tarda ~5 s en negar): tiene que quedar "sin acceso" sin preguntar' }
+    if ([int] $script:W11H['ConfirmCalled'] -ne 0) { throw 'sin admin se llamo Confirm-SecureBootUEFI' }
+    if ([string] $f.SecureBoot -ne 'si' -or [string] $f.SecureBootSource -ne 'registro') { throw ('Secure Boot sin admin sale del registro; got {0}/{1}' -f $f.SecureBoot, $f.SecureBootSource) }
+    $w = $mp.Win11Readiness
+    if ([string] $w.Veredicto -ne 'no se pudo determinar') { throw ('esperaba "no se pudo determinar"; got {0} ({1})' -f $w.Veredicto, $w.Motivo) }
+    [object[]] $tpm = @(@($w.Items) | Where-Object { [string] $_.Id -eq 'TPM' })
+    if ($tpm.Count -ne 1 -or [string] $tpm[0].Estado -ne 'sin acceso') { throw 'item TPM sin admin: esperaba Estado "sin acceso"' }
+    if (@(@($mp.Advisories) | Where-Object { $_ -match '^Win11: no se pudo determinar' -and $_ -match 'TPM' }).Count -ne 1) { throw ('Advisories: {0}' -f (@($mp.Advisories) -join ' | ')) }
+}
+
+Test-SmokeFunction 'Win11Readiness' 'handler del relevo: Legacy -> no apto; Win11 24H2 Home -> alerta 26H2 y PxHlpa64 3.1.16 -> alerta, sin linea "Win11:"' {
+    $mp = Invoke-W11ProfileHarness -Os $script:W11OsWin10 -Firmware 'Legacy' -SecureBoot 0
+    if ([string] $mp.Win11Readiness.Veredicto -ne 'no apto' -or [string] $mp.Win11Readiness.Motivo -notmatch 'Legacy') { throw ('Legacy: {0} ({1})' -f $mp.Win11Readiness.Veredicto, $mp.Win11Readiness.Motivo) }
+    if (@(@($mp.Advisories) | Where-Object { $_ -match '^Win11: no apto' }).Count -ne 1) { throw ('Advisories Legacy: {0}' -f (@($mp.Advisories) -join ' | ')) }
+    $mp = Invoke-W11ProfileHarness -Os $script:W11OsWin11Home24 -PxVersion '3.1.16.0'
+    [string[]] $adv = @($mp.Advisories)
+    foreach ($pat in @('24H2 sin parches desde el 13-10-2026: pasar a 26H2 \(enablement package, un reinicio\)', 'PxHlpa64\.sys 3\.1\.16\.0: con VBS/HVCI no arranca')) {
+        if (@($adv | Where-Object { $_ -match $pat }).Count -ne 1) { throw ('Advisories sin "{0}": {1}' -f $pat, ($adv -join ' | ')) }
+    }
+    if (@($adv | Where-Object { $_ -match '^Win11:' }).Count -ne 0) { throw 'ya esta en Win11: el veredicto de migracion no va al banner' }
+}
+
+Test-SmokeFunction 'Win11Readiness' 'handler del relevo (#132): Ryzen+Win11 sin AMD.Power.Processor.Settings o < 7.0.3.5 -> verificar; 8.0.0.13 -> nada; Intel -> no aplica sin consultar' {
+    [string] $ryzen = 'AMD Ryzen 7 5800H with Radeon Graphics'
+    $mp = Invoke-W11ProfileHarness -Os $script:W11OsWin11Home25 -Cpu $ryzen -AmdPackages @()
+    if ([string] $mp.Win11Readiness.Facts.AmdProcessorPackage -ne 'no está') { throw ('sin paquete: esperaba "no está"; got {0}' -f $mp.Win11Readiness.Facts.AmdProcessorPackage) }
+    if (@(@($mp.Advisories) | Where-Object { $_ -match 'instalar el chipset driver de AMD' }).Count -ne 1) { throw ('sin paquete no avisa: {0}' -f (@($mp.Advisories) -join ' | ')) }
+    $otro = [PSCustomObject]@{ PackageName = 'Otro.Paquete'; Version = '1.0.0.0'; IsInstalled = $true }
+    $amd  = [PSCustomObject]@{ PackageName = 'AMD.Power.Processor.Settings'; Version = '8.0.0.13'; IsInstalled = $false }
+    $mp = Invoke-W11ProfileHarness -Os $script:W11OsWin11Home25 -Cpu $ryzen -AmdPackages @($otro, $amd)
+    if ([string] $mp.Win11Readiness.Facts.AmdProcessorPackage -ne '8.0.0.13') { throw ('esperaba 8.0.0.13; got {0}' -f $mp.Win11Readiness.Facts.AmdProcessorPackage) }
+    if (@(@($mp.Advisories) | Where-Object { $_ -match 'chipset' }).Count -ne 0) { throw '8.0.0.13 no debe avisar' }
+    $mp = Invoke-W11ProfileHarness -Os $script:W11OsWin11Home25 -Cpu $ryzen -AmdPackages @([PSCustomObject]@{ PackageName = 'AMD.Power.Processor.Settings'; Version = '7.0.3.4' })
+    if (@(@($mp.Advisories) | Where-Object { $_ -match 'instalar el chipset driver de AMD' }).Count -ne 1) { throw '7.0.3.4 (< 7.0.3.5) tiene que avisar' }
+    $mp = Invoke-W11ProfileHarness -Os $script:W11OsWin11Home25 -Cpu '12th Gen Intel(R) Core(TM) i5-12400F' -AmdPackages @($amd)
+    if ([string] $mp.Win11Readiness.Facts.AmdProcessorPackage -ne 'no aplica') { throw ('Intel: esperaba "no aplica"; got {0}' -f $mp.Win11Readiness.Facts.AmdProcessorPackage) }
+    if ([int] $script:W11H['AmdQueried'] -ne 0) { throw 'Intel: no se consulta Get-ProvisioningPackage (cuesta ~3 s)' }
+}
+
+# ── handler del [8] (Invoke-ClientReport, no el renderer) ──
+$script:W11SnapWin11Json = @'
+{
+  "Phase": "Post",
+  "ComputerName": "PC-W11",
+  "CPU": { "Name": "AMD Ryzen 5 3500U with Radeon Vega Mobile Gfx", "Cores": 4, "Threads": 8 },
+  "RamTotalGb": 7.9,
+  "Windows": {
+    "ProductName": "Windows 10 Home", "EditionId": "Core", "DisplayVersion": "24H2", "Build": 26100, "Ubr": 4061,
+    "WindowsVersion": "Windows 11", "Elevated": true, "FirmwareType": "UEFI", "SecureBoot": "si", "SecureBootSource": "Confirm-SecureBootUEFI",
+    "TpmPresent": "si", "TpmEnabled": "si", "TpmActivated": "si", "TpmSpecVersion": "2.0, 0, 1.59",
+    "RamGb": 8, "SystemDiskGb": 238.47, "CpuName": "AMD Ryzen 5 3500U with Radeon Vega Mobile Gfx",
+    "PxHlpa64": "3.1.16.0", "AmdProcessorPackage": "no está"
+  }
+}
+'@
+$script:W11SnapWin10Json = @'
+{
+  "Phase": "Post",
+  "ComputerName": "PC-W10",
+  "CPU": { "Name": "Intel(R) Core(TM) i5-8250U CPU @ 1.60GHz", "Cores": 4, "Threads": 8 },
+  "RamTotalGb": 7.9,
+  "Windows": {
+    "ProductName": "Windows 10 Pro", "EditionId": "Professional", "DisplayVersion": "22H2", "Build": 19045, "Ubr": 6456,
+    "WindowsVersion": "Windows 10", "Elevated": true, "FirmwareType": "UEFI", "SecureBoot": "si", "SecureBootSource": "Confirm-SecureBootUEFI",
+    "TpmPresent": "si", "TpmEnabled": "no", "TpmActivated": "no", "TpmSpecVersion": "2.0, 0, 1.38",
+    "RamGb": 8, "SystemDiskGb": 238.47, "CpuName": "Intel(R) Core(TM) i5-8250U CPU @ 1.60GHz",
+    "PxHlpa64": "no está", "AmdProcessorPackage": "no aplica"
+  }
+}
+'@
+
+Test-SmokeFunction 'Win11Readiness' 'handler [8]: snapshot con bloque Windows (Win11 24H2 Home) -> seccion Windows en llano, sin jerga de operador' {
+    [string] $html = Invoke-Hd3ClientReportHarness -SnapshotJson $script:W11SnapWin11Json
+    foreach ($want in @('sub-title">Windows<', 'Windows 11 Home, versión 24H2', 'dejó de recibir actualizaciones de seguridad el 13/10/2026', 'versión 26H2')) {
+        if ($html -notmatch [regex]::Escape($want)) { throw ('falta "{0}" en el HTML del [8]' -f $want) }
+    }
+    foreach ($jerga in @('AMD.Power', 'chipset', 'CPPC', 'PxHlpa', 'enablement', 'HVCI', 'heurística')) {
+        if ($html -match [regex]::Escape($jerga)) { throw ('jerga de operador en el papel del cliente: {0}' -f $jerga) }
+    }
+}
+
+Test-SmokeFunction 'Win11Readiness' 'handler [8]: Win10 22H2 apto con BIOS -> texto de BIOS + ESU al cliente' {
+    [string] $html = Invoke-Hd3ClientReportHarness -SnapshotJson $script:W11SnapWin10Json
+    foreach ($want in @('Windows 10 Pro, versión 22H2', 'después de activar opciones de seguridad', '12/10/2027', 'Configuración &gt; Windows Update')) {
+        if ($html -notmatch [regex]::Escape($want)) { throw ('falta "{0}" en el HTML del [8]' -f $want) }
+    }
+}
+
+Test-SmokeFunction 'Win11Readiness' 'handler [8]: snapshot VIEJO sin bloque Windows no rompe (StrictMode) y no dibuja la seccion' {
+    [string] $html = Invoke-Hd3ClientReportHarness -SnapshotJson $script:Hd3OldSnapJson
+    if ($html -notmatch 'Tu equipo') { throw 'el [8] no dibujo la ficha con el snapshot viejo' }
+    if ($html -match 'sub-title">Windows<') { throw 'snapshot sin bloque Windows: la seccion no se dibuja' }
+}
+
+Test-SmokeFunction 'Win11Readiness' 'job real de telemetria (solo Telemetry.ps1): el snapshot trae el bloque Windows con estados validos (T-N1)' {
+    [object] $snap = (Get-Hd3JobSnapshotJson) | ConvertFrom-Json
+    if ($null -eq $snap.PSObject.Properties['Windows'] -or $null -eq $snap.Windows) { throw 'el snapshot del job no trae Windows: el lector no esta al alcance del job (T-N1)' }
+    $w = $snap.Windows
+    if ([int] $w.Build -le 0) { throw 'Windows.Build vacio en el job' }
+    [string[]] $estados = @('si', 'no', 'sin acceso', 'no determinado')
+    foreach ($k in @('TpmPresent', 'TpmEnabled', 'TpmActivated', 'SecureBoot')) {
+        [object] $val = $w.PSObject.Properties[$k].Value
+        if ($val -isnot [string] -or $estados -notcontains $val) { throw ('Windows.{0} fuera del vocabulario: "{1}"' -f $k, $val) }
+    }
+    if (-not [bool] $w.Elevated -and [string] $w.TpmPresent -ne 'sin acceso') { throw ('sin admin el TPM es "sin acceso"; got {0}' -f $w.TpmPresent) }
+}
+
+Test-SmokeFunction 'Win11Readiness' 'guard: lector y evaluacion de #154 sin cmdlets que escriban (AST, barre core\ y modules\)' {
+    [string] $root = Split-Path -Parent $PSScriptRoot
+    [System.Collections.Generic.List[string]] $hits = [System.Collections.Generic.List[string]]::new()
+    [int] $nFn = 0
+    foreach ($dir in @('core', 'modules')) {
+        foreach ($file in @(Get-ChildItem -LiteralPath (Join-Path $root $dir) -Filter '*.ps1' -File)) {
+            $ast = [System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref] $null, [ref] $null)
+            foreach ($fn in @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -match 'Win11|WindowsReadiness' }, $true))) {
+                $nFn++
+                foreach ($c in @($fn.Body.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true))) {
+                    [string] $cn = [string] $c.GetCommandName()
+                    if ($cn -match '^(Set|New|Remove|Clear|Enable|Disable|Install|Uninstall|Add|Initialize|Register|Unregister|Rename|Move|Copy|Start|Stop|Restart|Update|Out|Export)-' -or $cn -eq 'Invoke-CimMethod') {
+                        $hits.Add(('{0}:{1} {2} -> {3}' -f $file.Name, $c.Extent.StartLineNumber, $fn.Name, $cn))
+                    }
+                }
+            }
+        }
+    }
+    if ($nFn -lt 10) { throw ('el guard encontro {0} funciones de #154: se vacio (se mudo el codigo?)' -f $nFn) }
+    if ($hits.Count -gt 0) { throw ('cmdlets que escriben en el lector/evaluacion: {0}' -f ($hits -join '; ')) }
+}
+
 # --- #52: hive privado para el listado Win32 (sin tocar el registro de la PC) ---
 # Get-InstalledWin32Apps lee el registro por .NET desde #52, asi que ya no hay un
 # Get-ItemProperty que shadowear para inyectar apps. En su lugar: adentro del PROCESO

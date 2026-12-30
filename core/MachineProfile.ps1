@@ -564,6 +564,26 @@ function Get-MachineProfile {
         }
     } catch { }
 
+    # #154 (+ #132): ¿pasa a Win11, esta con parches, ESU, PxHlpa64, CPPC en Ryzen?
+    # Lector en modules\Telemetry.ps1 (T-N1), evaluacion en modules\Win11Readiness.ps1.
+    # Reusa la CPU y la RAM INSTALADA (modulos) de arriba; el firmware sale de
+    # Get-PctkFirmwareType. Los avisos van al banner [HW], como #90 (1). Sin admin el
+    # TPM queda 'sin acceso' (nunca 'no'). Costo: en Ryzen + Win11 suma ~3 s por
+    # Get-ProvisioningPackage (medido 09-12); en el resto, milisegundos.
+    [object] $win11 = $null
+    try {
+        [string] $fwType = ''
+        try { $fwType = [string] (Get-PctkFirmwareType) } catch { $fwType = '' }
+        [double] $ramInstalledGb = 0
+        foreach ($rm in $ramModules) {
+            if ($null -ne $rm -and $null -ne $rm.PSObject.Properties['CapacityGb']) { $ramInstalledGb += [double] $rm.CapacityGb }
+        }
+        $win11 = Get-Win11Readiness -FirmwareType $fwType -CpuName $cpuName -RamGb $ramInstalledGb
+        foreach ($wa in @(Get-Win11ReadinessAdvisories -Verdict $win11)) {
+            if (-not [string]::IsNullOrWhiteSpace([string] $wa)) { $advisories += [string] $wa }
+        }
+    } catch { $win11 = $null }
+
     return [PSCustomObject]@{
         IsLaptop         = $isLaptop
         RamMB            = $ramMB
@@ -611,6 +631,8 @@ function Get-MachineProfile {
         Advisories       = [string[]] @($advisories | ForEach-Object { [string]$_ })
         # ── #90 (1): resultado por detector (Id, Nombre, Estado, Detalle, Aviso) ─
         GpuChecks        = [object[]] $gpuChecks
+        # ── #154 (+ #132): veredicto Win11 + alertas + Facts (los datos crudos) ─
+        Win11Readiness   = $win11
     }
 }
 
