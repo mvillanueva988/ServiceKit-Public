@@ -932,6 +932,39 @@ function ConvertTo-WindowsReadinessErrorState {
     return 'no determinado'
 }
 
+function Get-HvciRegistryFacts {
+    <#
+        #155: lo que dice el registro de Integridad de memoria, CRUDO: el numero tal
+        cual; valor o key ausente = 'no está'; sin permiso = 'sin acceso'; cualquier
+        otro error = 'no determinado'. Nunca 0 ni $false inventados. Que significa
+        cada valor NO se decide aca (ver Get-HvciOrigin en CoreIsolation.ps1).
+        Acceso denegado en el registro = SecurityException (medido 29-12 con
+        HKLM:\SECURITY\Policy); su mensaje sale traducido, por eso se mira el tipo.
+    #>
+    [CmdletBinding()]
+    [OutputType([PSCustomObject])]
+    param()
+    [string[]] $names = @('Enabled', 'WasEnabledBy', 'ChangedInBootCycle')
+    $facts = [ordered]@{}
+    foreach ($n in $names) { $facts[$n] = 'no está' }
+    try {
+        $key = Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity' -ErrorAction Stop
+        if ($null -ne $key) {
+            foreach ($n in $names) {
+                $prop = $key.PSObject.Properties[$n]
+                if ($null -ne $prop -and $null -ne $prop.Value) { $facts[$n] = $prop.Value }
+            }
+        }
+    }
+    catch [System.Management.Automation.ItemNotFoundException] { }
+    catch {
+        [string] $state = 'sin acceso'
+        if ($_.Exception -isnot [System.Security.SecurityException]) { $state = ConvertTo-WindowsReadinessErrorState -Exception $_.Exception }
+        foreach ($n in $names) { $facts[$n] = $state }
+    }
+    return [PSCustomObject] $facts
+}
+
 function Test-PctkRyzenWin11 {
     # #132: el chequeo de CPPC / preferred cores aplica solo a AMD Ryzen con Win11.
     # Un solo predicado para el lector (decide si paga la consulta) y la evaluacion.
@@ -1649,6 +1682,10 @@ function Get-SystemSnapshot {
         }
     } catch { $qt['Win32_DeviceGuard'] = 'timeout' }
 
+    # #155: quien prendio Integridad de memoria. Solo registro (no depende del WMI
+    # de arriba). Los valores viajan crudos; la interpretacion es de la sesion.
+    [PSCustomObject] $hvciRegistry = Get-HvciRegistryFacts
+
     # ── USB + HID devices (skip en VM — §3d) ─────────────────────────────────
     [PSCustomObject[]] $usbDevices = @()
     [PSCustomObject[]] $hidDevices = @()
@@ -1880,6 +1917,8 @@ function Get-SystemSnapshot {
         Events            = $events
         # ── #154 (+ #132): Windows / aptitud Win11 / parches (datos, sin veredicto) ─
         Windows           = $windowsFacts
+        # ── #155: registro de Integridad de memoria (al final: shape invariante)
+        HvciRegistry      = $hvciRegistry
     }
 }
 

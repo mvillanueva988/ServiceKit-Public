@@ -7438,6 +7438,150 @@ Test-SmokeFunction 'Win11Readiness' 'guard: lector y evaluacion de #154 sin cmdl
     if ($hits.Count -gt 0) { throw ('cmdlets que escriben en el lector/evaluacion: {0}' -f ($hits -join '; ')) }
 }
 
+# ─── #155: HVCI que Windows vuelve a prender: quien la prendio, sin inventar ────
+# No hay fuente primaria que diga que significa cada valor de WasEnabledBy, asi que
+# la tabla de produccion esta VACIA. Los casos "Windows"/"usuario" se prueban con
+# una tabla SINTETICA (901/902, valores que no existen) para ejercitar el cableado.
+function New-Hvci155DeniedException {
+    # Mensaje en ingles a proposito: el clasificador no puede depender del idioma.
+    return [System.Security.SecurityException]::new('Requested registry access is not allowed.')
+}
+function Invoke-Hvci155Reader {
+    # Corre el lector REAL con Get-ItemProperty sombreado. -Values $null = sin la key.
+    param([AllowNull()] [hashtable] $Values, [object] $Throw = $null)
+    function Get-ItemProperty {
+        [CmdletBinding()] param([Parameter(Position = 0)] [string] $Path, [string] $LiteralPath, [string] $Name)
+        if ($null -ne $Throw) { throw $Throw }
+        if ($null -eq $Values) { throw [System.Management.Automation.ItemNotFoundException]::new('no existe') }
+        return [PSCustomObject] $Values
+    }
+    return (Get-HvciRegistryFacts)
+}
+function Get-Hvci155Html {
+    param([AllowNull()] [object] $Registry, [bool] $Running = $true)
+    $snap = [ordered]@{
+        Phase = 'Post'; ComputerName = 'PC-155'; CPU = @{ Name = 'AMD Ryzen 5 5600G'; Cores = 6; Threads = 12 }; RamTotalGb = 16
+        DeviceGuard = @{ VbsConfigured = $true; VbsRunning = $true; HvciRunning = $Running; CredentialGuardRunning = $false }
+    }
+    if ($null -ne $Registry) { $snap['HvciRegistry'] = $Registry }
+    return (Invoke-Hd3ClientReportHarness -SnapshotJson (([PSCustomObject] $snap) | ConvertTo-Json -Depth 5))
+}
+$script:Hvci155ClientText = 'Integridad de memoria (una protección de Windows) la activó una actualización de Windows; puede bajar el rendimiento en juegos.'
+
+Test-SmokeFunction 'Hvci155' 'atribucion: sin fuente primaria la tabla esta vacia y todo valor da "origen no documentado" con el crudo' {
+    if ((Get-HvciOriginTable).Count -ne 0) { throw 'la tabla de origenes tiene valores: cada uno necesita fuente primaria de Microsoft' }
+    foreach ($val in @(0, 1, 2, 5, 'no está', 'sin acceso', 'no determinado')) {
+        $a = Get-HvciOrigin -Facts ([PSCustomObject]@{ Enabled = 1; WasEnabledBy = $val; ChangedInBootCycle = 'no está' })
+        if ([string] $a.Origen -ne 'origen no documentado') { throw ('WasEnabledBy={0}: origen inventado "{1}"' -f $val, $a.Origen) }
+        if ([string] $a.Valor -ne [string] $val) { throw ('WasEnabledBy={0}: se perdio el valor crudo (got "{1}")' -f $val, $a.Valor) }
+    }
+    if ([string] (Get-HvciOrigin -Facts $null).Origen -ne 'origen no documentado') { throw 'sin datos: esperaba origen no documentado' }
+}
+
+Test-SmokeFunction 'Hvci155' 'atribucion: con una tabla (sintetica) distingue Windows de usuario' {
+    function Get-HvciOriginTable { return @{ '901' = 'Windows'; '902' = 'usuario' } }
+    foreach ($case in @(@(901, 'Windows'), @(902, 'usuario'), @(903, 'origen no documentado'))) {
+        $a = Get-HvciOrigin -Facts ([PSCustomObject]@{ WasEnabledBy = $case[0] })
+        if ([string] $a.Origen -ne $case[1]) { throw ('{0}: esperaba {1}; got {2}' -f $case[0], $case[1], $a.Origen) }
+    }
+}
+
+Test-SmokeFunction 'Hvci155' 'lector: numero crudo; ausente = "no está"; acceso denegado = "sin acceso" (nunca 0 ni false)' {
+    $r = Invoke-Hvci155Reader -Values @{ Enabled = 1; WasEnabledBy = 7; ChangedInBootCycle = 3 }
+    if ($r.Enabled -ne 1 -or $r.WasEnabledBy -ne 7 -or $r.ChangedInBootCycle -ne 3) { throw ('crudos: {0}' -f ($r | ConvertTo-Json -Compress)) }
+    $r = Invoke-Hvci155Reader -Values @{ Enabled = 0 }
+    if (-not ($r.Enabled -is [int]) -or $r.Enabled -ne 0 -or $r.WasEnabledBy -ne 'no está' -or $r.ChangedInBootCycle -ne 'no está') { throw ('valores ausentes: {0}' -f ($r | ConvertTo-Json -Compress)) }
+    $cases = @(
+        @((Invoke-Hvci155Reader -Values $null), 'no está'),
+        @((Invoke-Hvci155Reader -Values $null -Throw (New-Hvci155DeniedException)), 'sin acceso'),
+        @((Invoke-Hvci155Reader -Values $null -Throw ([System.UnauthorizedAccessException]::new('denied'))), 'sin acceso'),
+        @((Invoke-Hvci155Reader -Values $null -Throw ([System.IO.IOException]::new('otra cosa'))), 'no determinado'))
+    foreach ($c in $cases) {
+        foreach ($k in @('Enabled', 'WasEnabledBy', 'ChangedInBootCycle')) {
+            [object] $v = $c[0].PSObject.Properties[$k].Value
+            if ($v -isnot [string] -or $v -ne $c[1]) { throw ('{0}: esperaba "{1}"; got "{2}"' -f $k, $c[1], $v) }
+        }
+    }
+}
+
+Test-SmokeFunction 'Hvci155' 'Get-CoreIsolationStatus suma los crudos y la atribucion (registro y CIM sombreados)' {
+    function Get-CimInstance {
+        [CmdletBinding()] param([string] $Namespace, [string] $ClassName)
+        if ($ClassName -eq 'Win32_DeviceGuard') { return [PSCustomObject]@{ VirtualizationBasedSecurityStatus = 2; SecurityServicesConfigured = @(2); SecurityServicesRunning = @(2) } }
+        return [PSCustomObject]@{ HypervisorPresent = $true }
+    }
+    function Get-ItemProperty {
+        [CmdletBinding()] param([Parameter(Position = 0)] [string] $Path, [string] $LiteralPath)
+        return [PSCustomObject]@{ Enabled = 1; WasEnabledBy = 7 }
+    }
+    $s = Get-CoreIsolationStatus
+    if (-not $s.HvciRunning -or $s.HvciRegistryEnabled -ne 1) { throw 'cambio lo que ya devolvia' }
+    if ($s.HvciRegistry.WasEnabledBy -ne 7 -or $s.HvciRegistry.ChangedInBootCycle -ne 'no está') { throw ('crudos: {0}' -f ($s.HvciRegistry | ConvertTo-Json -Compress)) }
+    if ([string] $s.HvciOrigin.Origen -ne 'origen no documentado') { throw ('origen: {0}' -f $s.HvciOrigin.Origen) }
+}
+
+Test-SmokeFunction 'Hvci155' 'handler [8]: HVCI corriendo y atribuida a Windows -> renglon al cliente, sin jerga' {
+    function Get-HvciOriginTable { return @{ '901' = 'Windows'; '902' = 'usuario' } }
+    [string] $html = Get-Hvci155Html -Registry (Invoke-Hvci155Reader -Values @{ Enabled = 1; WasEnabledBy = 901 })
+    if ($html -notmatch [regex]::Escape($script:Hvci155ClientText)) { throw 'falta el renglon de Integridad de memoria' }
+    foreach ($jerga in @('HVCI', '\bVBS\b', 'WasEnabledBy')) { if ($html -match $jerga) { throw ('jerga en el papel: {0}' -f $jerga) } }
+}
+
+Test-SmokeFunction 'Hvci155' 'handler [8]: usuario, apagada o sin dato -> sin renglon' {
+    function Get-HvciOriginTable { return @{ '901' = 'Windows'; '902' = 'usuario' } }
+    foreach ($case in @(
+            @{ N = 'usuario';    Reg = (Invoke-Hvci155Reader -Values @{ Enabled = 1; WasEnabledBy = 902 }); Run = $true },
+            @{ N = 'apagada';    Reg = (Invoke-Hvci155Reader -Values @{ Enabled = 0; WasEnabledBy = 901 }); Run = $false },
+            @{ N = 'sin acceso'; Reg = (Invoke-Hvci155Reader -Values $null -Throw (New-Hvci155DeniedException)); Run = $true })) {
+        [string] $html = Get-Hvci155Html -Registry $case.Reg -Running $case.Run
+        if ($html -match 'Integridad de memoria') { throw ('{0}: no se le dice nada al cliente' -f $case.N) }
+    }
+}
+
+Test-SmokeFunction 'Hvci155' 'handler [8]: con la tabla REAL ningun valor llega al cliente; snapshot viejo sin los campos no rompe' {
+    foreach ($val in @(0, 1, 2)) {
+        [string] $html = Get-Hvci155Html -Registry (Invoke-Hvci155Reader -Values @{ Enabled = 1; WasEnabledBy = $val })
+        if ($html -match 'Integridad de memoria') { throw ('WasEnabledBy={0}: origen no documentado no va al cliente' -f $val) }
+    }
+    [string] $html = Get-Hvci155Html -Registry $null
+    if ($html -notmatch 'Tu equipo' -or $html -match 'Integridad de memoria') { throw 'snapshot sin HvciRegistry: ficha si, renglon no' }
+    $html = Invoke-Hd3ClientReportHarness -SnapshotJson $script:Hd3OldSnapJson
+    if ($html -notmatch 'Tu equipo' -or $html -match 'Integridad de memoria') { throw 'snapshot viejo: ficha si, renglon no' }
+}
+
+Test-SmokeFunction 'Hvci155' 'job real de telemetria (solo Telemetry.ps1): el snapshot trae HvciRegistry con estados validos' {
+    [object] $snap = (Get-Hd3JobSnapshotJson) | ConvertFrom-Json
+    if ($null -eq $snap.PSObject.Properties['HvciRegistry'] -or $null -eq $snap.HvciRegistry) { throw 'el snapshot del job no trae HvciRegistry' }
+    foreach ($k in @('Enabled', 'WasEnabledBy', 'ChangedInBootCycle')) {
+        $p = $snap.HvciRegistry.PSObject.Properties[$k]
+        if ($null -eq $p -or $null -eq $p.Value) { throw ('falta HvciRegistry.{0}' -f $k) }
+        if ($p.Value -is [bool]) { throw ('HvciRegistry.{0} es booleano' -f $k) }
+        if ($p.Value -is [string] -and @('no está', 'sin acceso', 'no determinado') -notcontains $p.Value) { throw ('HvciRegistry.{0} fuera del vocabulario: "{1}"' -f $k, $p.Value) }
+    }
+}
+
+Test-SmokeFunction 'Hvci155' 'guard: lector, atribucion y texto de #155 sin cmdlets que escriban (AST, barre core\ y modules\)' {
+    [string] $root = Split-Path -Parent $PSScriptRoot
+    [System.Collections.Generic.List[string]] $hits = [System.Collections.Generic.List[string]]::new()
+    [int] $nFn = 0
+    foreach ($dir in @('core', 'modules')) {
+        foreach ($file in @(Get-ChildItem -LiteralPath (Join-Path $root $dir) -Filter '*.ps1' -File)) {
+            $ast = [System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref] $null, [ref] $null)
+            foreach ($fn in @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -match 'Hvci|CoreIsolationStatus' -and $n.Name -notmatch '^(Disable|Enable)-Hvci$' }, $true))) {
+                $nFn++
+                foreach ($c in @($fn.Body.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true))) {
+                    [string] $cn = [string] $c.GetCommandName()
+                    if ($cn -match '^(Set|New|Remove|Clear|Enable|Disable|Install|Uninstall|Add|Initialize|Register|Unregister|Rename|Move|Copy|Start|Stop|Restart|Update|Out|Export)-' -or $cn -eq 'Invoke-CimMethod') {
+                        $hits.Add(('{0}:{1} {2} -> {3}' -f $file.Name, $c.Extent.StartLineNumber, $fn.Name, $cn))
+                    }
+                }
+            }
+        }
+    }
+    if ($nFn -lt 5) { throw ('el guard encontro {0} funciones de #155: se vacio (se mudo el codigo?)' -f $nFn) }
+    if ($hits.Count -gt 0) { throw ('cmdlets que escriben: {0}' -f ($hits -join '; ')) }
+}
+
 # --- #52: hive privado para el listado Win32 (sin tocar el registro de la PC) ---
 # Get-InstalledWin32Apps lee el registro por .NET desde #52, asi que ya no hay un
 # Get-ItemProperty que shadowear para inyectar apps. En su lugar: adentro del PROCESO
