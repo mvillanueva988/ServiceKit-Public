@@ -462,9 +462,14 @@ function Get-LastBundleMarker {
 function Test-BundleAlreadyTaken {
     <#
     .SYNOPSIS
-        $true si YA se genero el bundle para ESTA PC (marcador presente y
-        hostname coincidente). Un marcador de otra PC (USB del tecnico que viene
-        de otro cliente) NO cuenta: ahi hay que empaquetar igual.
+        $true si YA se genero el bundle para ESTA PC (marcador presente,
+        hostname coincidente y closed_at de las ultimas 24 horas). Un marcador
+        de otra PC (USB del tecnico que viene de otro cliente) NO cuenta: ahi
+        hay que empaquetar igual.
+
+        #166: tampoco cuenta el de una visita anterior -- el [U] decia "ya se
+        genero" y lo de hoy se iba sin empaquetar. Sin closed_at legible vale
+        como hasta ahora.
     .OUTPUTS
         [bool]
     #>
@@ -477,7 +482,15 @@ function Test-BundleAlreadyTaken {
     $marker = Get-LastBundleMarker -OutputRootOverride $OutputRootOverride
     if ($null -eq $marker) { return $false }
     if ($null -eq $marker.PSObject.Properties['hostname']) { return $false }
-    return ([string]$marker.hostname -eq $env:COMPUTERNAME)
+    if ([string]$marker.hostname -ne $env:COMPUTERNAME) { return $false }
+
+    if ($null -eq $marker.PSObject.Properties['closed_at']) { return $true }
+    $cerrado = [System.DateTimeOffset]::MinValue
+    if (-not [System.DateTimeOffset]::TryParse([string]$marker.closed_at, [System.Globalization.CultureInfo]::InvariantCulture,
+            [System.Globalization.DateTimeStyles]::None, [ref]$cerrado)) { return $true }
+    # Valor absoluto: un ajuste de reloj entre el [L] y el [U] no duplica, y una
+    # fecha muy en el futuro (reloj que estaba mal) no cuenta como reciente.
+    return ([math]::Abs(((Get-Date) - $cerrado.LocalDateTime).TotalHours) -le 24)
 }
 
 # ─── Si el paquete ya viajo al CRM ────────────────────────────────────────────
