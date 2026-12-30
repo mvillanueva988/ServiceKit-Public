@@ -9715,6 +9715,8 @@ Test-SmokeFunction 'DatosService' 'T1 (h) 404, 500, timeout y corte a mitad: el 
             if ($r.Audit -notmatch 'Crm\.Upload\|Success' -or $r.Audit -notmatch 'Crm\.Datos\|Failed') { throw ($modo + ' audit: ' + $r.Audit) }
 
             # Y el resultado del ofrecimiento no cambia.
+            function Test-PctkInteractiveConsole { $true }
+            function Write-ActionAudit { param($Action, $Status, $Summary, $Details) }
             $o = Invoke-CrmUploadOffer -ZipPath $zip -OutputRootOverride $root -YaConfirmado
             if (-not $o.Ok -or $o.Motivo -ne '') { throw ($modo + ': el segundo pedido cambio el resultado del [L]') }
         }

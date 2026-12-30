@@ -35,6 +35,10 @@ Set-StrictMode -Version Latest
 # pero avisar antes de empujar los bytes da un mensaje mejor y no gasta la subida.
 $script:CrmMaxBundleBytes = 25MB
 
+# #160 T1: el segundo pedido (los datos del service). El servidor corta en 512 KB.
+$script:CrmMaxDatosBytes = 512KB
+$script:CrmDatosTimeoutSeconds = 20
+
 # ─── Configuracion (donde esta el CRM y con que llave) ────────────────────────
 
 function Get-CrmConfigPath {
@@ -71,8 +75,8 @@ function ConvertFrom-CrmConnectionString {
 
         POR QUE UN SOLO PEGADO Y NO DOS PREGUNTAS: esto se tipea en la PC de un
         cliente, muchas veces por AnyDesk, donde cada pegado del portapapeles es
-        un viaje. Una linea = un Ctrl+V. El script del CRM (nuevo-token.ts) la
-        imprime ya armada para copiar.
+        un viaje. Una linea = un Ctrl+V. El CRM, en "Llaves de subida", la
+        muestra ya armada para copiar.
 
         Valida que la direccion sea https. No es purismo: el token viaja en una
         cabecera, y por http lo lee cualquiera que este en el medio -- que en la
@@ -245,7 +249,7 @@ function ConvertFrom-CrmRespuesta {
         login, un portal cautivo de wifi, un proxy corporativo -- es "algo
         contesto", no "el paquete se guardo".
     .OUTPUTS
-        [PSCustomObject] Confirmado, Duplicate, Key.
+        [PSCustomObject] Confirmado, Duplicate, Key, Id.
     #>
     [CmdletBinding()]
     [OutputType([PSCustomObject])]
@@ -254,7 +258,7 @@ function ConvertFrom-CrmRespuesta {
         [AllowEmptyString()] [string] $Cuerpo
     )
 
-    [PSCustomObject] $r = [PSCustomObject]@{ Confirmado = $false; Duplicate = $false; Key = '' }
+    [PSCustomObject] $r = [PSCustomObject]@{ Confirmado = $false; Duplicate = $false; Key = ''; Id = '' }
     if ($Code -lt 200 -or $Code -ge 300) { return $r }
 
     try {
@@ -266,6 +270,8 @@ function ConvertFrom-CrmRespuesta {
         $r.Confirmado = $true
         if ($null -ne $j.PSObject.Properties['duplicado']) { $r.Duplicate = [bool]$j.duplicado }
         if ($null -ne $j.PSObject.Properties['clave'])     { $r.Key       = [string]$j.clave }
+        # El id con el que quedo: puede no ser el que se pidio (id ocupado).
+        if ($null -ne $j.PSObject.Properties['id'])        { $r.Id        = [string]$j.id }
     } catch {
         # No es el JSON del CRM. Confirmado queda en $false a proposito.
     }
@@ -317,10 +323,10 @@ function Get-CrmMensajeDeRespuestaRara {
     return ('El CRM no acepto el paquete (codigo {0}).' -f $Code)
 }
 
-function Send-BundleToCrm {
+function Invoke-CrmPut {
     <#
     .SYNOPSIS
-        Sube el ZIP. Devuelve un objeto contando que paso; NUNCA tira.
+        El PUT al CRM, para el paquete y para los datos. Devuelve que paso; NUNCA tira.
 
         POR QUE HttpWebRequest Y NO Invoke-WebRequest: cuando el servidor
         contesta un error, PS 5.1 tira una excepcion cuyo cuerpo de respuesta ya
@@ -330,7 +336,97 @@ function Send-BundleToCrm {
         verdad. Ademas evita la barra de progreso de Invoke-WebRequest, que en
         5.1 hace la transferencia mucho mas lenta (ya mordido en Launch.ps1).
     .OUTPUTS
-        [PSCustomObject] Ok, Duplicate, Key, Message, StatusCode.
+        [PSCustomObject] Respondio (hubo respuesta HTTP), Code, Cuerpo, Error.
+        Respondio=$false y SinRed=$true = no se llego al servidor.
+    #>
+    [CmdletBinding()]
+    [OutputType([PSCustomObject])]
+    param(
+        [Parameter(Mandatory)] [string] $Endpoint,
+        [Parameter(Mandatory)] [byte[]] $Bytes,
+        [Parameter(Mandatory)] [string] $ContentType,
+        [Parameter(Mandatory)] [string] $Token,
+        [hashtable] $Headers = @{},
+        [int]       $TimeoutSeconds = 120
+    )
+
+    [PSCustomObject] $r = [PSCustomObject]@{ Respondio = $false; SinRed = $false; Code = 0; Cuerpo = ''; Error = '' }
+
+    # TLS 1.2 explicito, igual que Launch.ps1: Windows 10 sin actualizar negocia
+    # TLS 1.0 por defecto y Cloudflare no lo acepta -- la conexion se cae con un
+    # error de "conexion cerrada" que no dice nada de TLS y manda a buscar el
+    # problema a cualquier lado menos al correcto.
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    } catch {
+        # Si esto falla estamos en un runtime muy raro; que lo diga el pedido.
+    }
+
+    $resp = $null
+    try {
+        $req = [System.Net.HttpWebRequest]::Create($Endpoint)
+        $req.Method            = 'PUT'
+        $req.ContentType       = $ContentType
+        $req.ContentLength     = $Bytes.Length
+        $req.Timeout           = $TimeoutSeconds * 1000
+        $req.ReadWriteTimeout  = $TimeoutSeconds * 1000
+        $req.UserAgent         = 'PCTk'
+        # NO seguir redirecciones. Por defecto .NET las sigue solo, y eso acá es
+        # peligroso: si la ruta de subida quedara detras de Cloudflare Access, el
+        # 302 al login se seguiria hasta la pantalla de Cloudflare, que contesta
+        # 200 con HTML -- y esto reportaria "subido" sin haber subido nada.
+        # Cazado el 2026-08-01 probando contra el CRM real.
+        $req.AllowAutoRedirect = $false
+        $req.Headers.Add('Authorization', ('Bearer {0}' -f $Token))
+        foreach ($k in $Headers.Keys) { $req.Headers.Add([string] $k, [string] $Headers[$k]) }
+
+        $reqStream = $req.GetRequestStream()
+        try {
+            $reqStream.Write($Bytes, 0, $Bytes.Length)
+        } finally {
+            $reqStream.Close()
+        }
+
+        $resp = $req.GetResponse()
+        $r.Code = [int]$resp.StatusCode
+        $sr = New-Object System.IO.StreamReader($resp.GetResponseStream())
+        try { $r.Cuerpo = $sr.ReadToEnd() } finally { $sr.Close() }
+        $r.Respondio = $true
+    }
+    catch [System.Net.WebException] {
+        $we = $_.Exception
+        # Con respuesta = el servidor contesto y hay un mensaje que vale la pena.
+        # Sin respuesta = no se llego (sin internet, DNS, proxy, cortafuegos).
+        if ($null -ne $we.Response) {
+            $r.Respondio = $true
+            try {
+                $r.Code = [int]$we.Response.StatusCode
+                $sr = New-Object System.IO.StreamReader($we.Response.GetResponseStream())
+                try { $r.Cuerpo = $sr.ReadToEnd() } finally { $sr.Close() }
+            } catch { }
+        } else {
+            $r.SinRed = $true
+            $r.Error = $we.Message
+        }
+    }
+    catch {
+        $r.Error = $_.Exception.Message
+    }
+    finally {
+        if ($null -ne $resp) {
+            try { $resp.Close() } catch { }
+        }
+    }
+
+    return $r
+}
+
+function Send-BundleToCrm {
+    <#
+    .SYNOPSIS
+        Sube el ZIP. Devuelve un objeto contando que paso; NUNCA tira.
+    .OUTPUTS
+        [PSCustomObject] Ok, Duplicate, Key, Id, Message, StatusCode.
     #>
     [CmdletBinding()]
     [OutputType([PSCustomObject])]
@@ -343,9 +439,9 @@ function Send-BundleToCrm {
     )
 
     function New-CrmResult {
-        param([bool] $Ok, [string] $Message, [bool] $Duplicate = $false, [string] $Key = '', [int] $StatusCode = 0)
+        param([bool] $Ok, [string] $Message, [bool] $Duplicate = $false, [string] $Key = '', [int] $StatusCode = 0, [string] $Id = '')
         return [PSCustomObject]@{
-            Ok = $Ok; Duplicate = $Duplicate; Key = $Key; Message = $Message; StatusCode = $StatusCode
+            Ok = $Ok; Duplicate = $Duplicate; Key = $Key; Id = $Id; Message = $Message; StatusCode = $StatusCode
         }
     }
 
@@ -379,49 +475,20 @@ function Send-BundleToCrm {
     [string] $bundleId = Get-BundleUploadId -ZipPath $ZipPath
     [string] $endpoint = ($Url.TrimEnd('/')) + '/api/subida/bundles'
 
-    # TLS 1.2 explicito, igual que Launch.ps1: Windows 10 sin actualizar negocia
-    # TLS 1.0 por defecto y Cloudflare no lo acepta -- la conexion se cae con un
-    # error de "conexion cerrada" que no dice nada de TLS y manda a buscar el
-    # problema a cualquier lado menos al correcto.
+    [hashtable] $headers = @{ 'X-PCTk-Computer' = $computer }
+    if (-not [string]::IsNullOrWhiteSpace($bundleId)) { $headers['X-PCTk-Bundle-Id'] = $bundleId }
+
     try {
-        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-    } catch {
-        # Si esto falla estamos en un runtime muy raro; que lo diga el pedido.
-    }
+        $p = Invoke-CrmPut -Endpoint $endpoint -Bytes $bytes -ContentType 'application/zip' -Token $Token `
+                -Headers $headers -TimeoutSeconds $TimeoutSeconds
 
-    $resp = $null
-    try {
-        $req = [System.Net.HttpWebRequest]::Create($endpoint)
-        $req.Method            = 'PUT'
-        $req.ContentType       = 'application/zip'
-        $req.ContentLength     = $bytes.Length
-        $req.Timeout           = $TimeoutSeconds * 1000
-        $req.ReadWriteTimeout  = $TimeoutSeconds * 1000
-        $req.UserAgent         = 'PCTk'
-        # NO seguir redirecciones. Por defecto .NET las sigue solo, y eso acá es
-        # peligroso: si la ruta de subida quedara detras de Cloudflare Access, el
-        # 302 al login se seguiria hasta la pantalla de Cloudflare, que contesta
-        # 200 con HTML -- y esto reportaria "subido" sin haber subido nada.
-        # Cazado el 2026-08-01 probando contra el CRM real.
-        $req.AllowAutoRedirect = $false
-        $req.Headers.Add('Authorization', ('Bearer {0}' -f $Token))
-        $req.Headers.Add('X-PCTk-Computer', $computer)
-        if (-not [string]::IsNullOrWhiteSpace($bundleId)) {
-            $req.Headers.Add('X-PCTk-Bundle-Id', $bundleId)
+        if ($p.SinRed) {
+            return (New-CrmResult -Ok $false -Message (
+                'No pude llegar al CRM ({0}). Puede ser que esta PC no tenga internet.' -f $p.Error))
         }
-
-        $reqStream = $req.GetRequestStream()
-        try {
-            $reqStream.Write($bytes, 0, $bytes.Length)
-        } finally {
-            $reqStream.Close()
+        if (-not $p.Respondio) {
+            return (New-CrmResult -Ok $false -Message ('La subida fallo: {0}' -f $p.Error))
         }
-
-        $resp = $req.GetResponse()
-        [int] $code = [int]$resp.StatusCode
-        [string] $cuerpo = ''
-        $sr = New-Object System.IO.StreamReader($resp.GetResponseStream())
-        try { $cuerpo = $sr.ReadToEnd() } finally { $sr.Close() }
 
         # UN 2xx NO ALCANZA PARA DECIR QUE SE SUBIO.
         #
@@ -435,40 +502,68 @@ function Send-BundleToCrm {
         # salido por pantalla como [OK] El paquete ya esta en el CRM. Decirle a
         # un operador que algo se guardo cuando no se guardo es peor que fallar:
         # se entera cuando va a buscar el bundle y no esta.
-        $veredicto = ConvertFrom-CrmRespuesta -Code $code -Cuerpo $cuerpo
+        $veredicto = ConvertFrom-CrmRespuesta -Code $p.Code -Cuerpo $p.Cuerpo
         if (-not $veredicto.Confirmado) {
-            return (New-CrmResult -Ok $false -StatusCode $code -Message (Get-CrmMensajeDeRespuestaRara -Code $code -Cuerpo $cuerpo))
+            return (New-CrmResult -Ok $false -StatusCode $p.Code -Message (Get-CrmMensajeDeRespuestaRara -Code $p.Code -Cuerpo $p.Cuerpo))
         }
 
-        return (New-CrmResult -Ok $true -Duplicate $veredicto.Duplicate -Key $veredicto.Key -StatusCode $code -Message 'Subido.')
-    }
-    catch [System.Net.WebException] {
-        $we = $_.Exception
-        # Con respuesta = el servidor contesto y hay un mensaje que vale la pena.
-        # Sin respuesta = no se llego (sin internet, DNS, proxy, cortafuegos).
-        if ($null -ne $we.Response) {
-            [int] $code = 0
-            [string] $cuerpo = ''
-            try {
-                $code = [int]$we.Response.StatusCode
-                $sr = New-Object System.IO.StreamReader($we.Response.GetResponseStream())
-                try { $cuerpo = $sr.ReadToEnd() } finally { $sr.Close() }
-            } catch { }
-
-            return (New-CrmResult -Ok $false -StatusCode $code -Message (Get-CrmMensajeDeRespuestaRara -Code $code -Cuerpo $cuerpo))
-        }
-
-        return (New-CrmResult -Ok $false -Message (
-            'No pude llegar al CRM ({0}). Puede ser que esta PC no tenga internet.' -f $we.Message))
+        return (New-CrmResult -Ok $true -Duplicate $veredicto.Duplicate -Key $veredicto.Key -Id $veredicto.Id -StatusCode $p.Code -Message 'Subido.')
     }
     catch {
         return (New-CrmResult -Ok $false -Message ('La subida fallo: {0}' -f $_.Exception.Message))
     }
-    finally {
-        if ($null -ne $resp) {
-            try { $resp.Close() } catch { }
-        }
+}
+
+function Send-DatosToCrm {
+    <#
+    .SYNOPSIS
+        #160 T1: el segundo pedido. Lee datos.json DEL ZIP que se acaba de subir y
+        se lo manda al CRM con el id que devolvio. NUNCA tira.
+    .OUTPUTS
+        [PSCustomObject] Intentado (se hizo el pedido), Ok, StatusCode, Motivo.
+        Sin id, sin datos.json (paquete de un PCTk viejo) o con mas de 512 KB no se
+        manda, y no es un error.
+    #>
+    [CmdletBinding()]
+    [OutputType([PSCustomObject])]
+    param(
+        [Parameter(Mandatory)] [string] $ZipPath,
+        [Parameter(Mandatory)] [string] $Url,
+        [Parameter(Mandatory)] [string] $Token,
+        [AllowEmptyString()] [string] $RunId = ''
+    )
+
+    [PSCustomObject] $r = [PSCustomObject]@{ Intentado = $false; Ok = $false; StatusCode = 0; Motivo = '' }
+
+    try {
+        if ([string]::IsNullOrWhiteSpace($RunId)) { $r.Motivo = 'sin-id'; return $r }
+
+        [byte[]] $bytes = @()
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $za = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
+        try {
+            $entry = $za.GetEntry('datos.json')
+            if ($null -eq $entry -or $entry.Length -eq 0) { $r.Motivo = 'sin-datos'; return $r }
+            if ($entry.Length -gt $script:CrmMaxDatosBytes) { $r.Motivo = 'grande'; return $r }
+            $ms = New-Object System.IO.MemoryStream
+            $s = $entry.Open()
+            try { $s.CopyTo($ms) } finally { $s.Dispose() }
+            $bytes = $ms.ToArray()
+        } finally { $za.Dispose() }
+
+        $r.Intentado = $true
+        [string] $endpoint = ('{0}/api/subida/bundles/{1}/datos' -f $Url.TrimEnd('/'), [Uri]::EscapeDataString($RunId))
+        $p = Invoke-CrmPut -Endpoint $endpoint -Bytes $bytes -ContentType 'application/json' -Token $Token `
+                -TimeoutSeconds $script:CrmDatosTimeoutSeconds
+        $r.StatusCode = $p.Code
+        $r.Ok = $p.Respondio -and (ConvertFrom-CrmRespuesta -Code $p.Code -Cuerpo $p.Cuerpo).Confirmado
+        if (-not $r.Ok) { $r.Motivo = 'fallo' }
     }
+    catch {
+        $r.Motivo = 'excepcion'
+    }
+
+    return $r
 }
 
 # ─── El ofrecimiento que ve el operador ───────────────────────────────────────
@@ -526,10 +621,12 @@ function Invoke-CrmUploadOffer {
         }
 
         $cfg = Get-CrmConfig -OutputRootOverride $OutputRootOverride
+        # #165: un codigo recien pegado no se guarda hasta saber que no es malo.
+        [bool] $porGuardar = $false
         if ($null -eq $cfg) {
             Write-Host ''
             Write-PctkHint '  Esta PC todavia no tiene la conexion al CRM. Pega el codigo (una sola vez).'
-            Write-PctkHint '  Sale del CRM con: node scripts/nuevo-token.ts "nombre de esta PC"'
+            Write-PctkHint '  Sale del CRM, en "Llaves de subida".'
             [string] $codigo = Read-Host '  Codigo de conexion (Enter para saltear)'
 
             if ([string]::IsNullOrWhiteSpace($codigo)) {
@@ -546,19 +643,48 @@ function Invoke-CrmUploadOffer {
                 return $salida
             }
 
-            if (-not (Save-CrmConfig -Url $parsed.Url -Token $parsed.Token -OutputRootOverride $OutputRootOverride)) {
-                $salida.Motivo = 'no-se-pudo-guardar'
-                Write-PctkWarn '  [!] No pude guardar la conexion; el paquete queda en el Escritorio.'
-                return $salida
-            }
-
-            Write-PctkOk '  [OK] Conexion guardada. Queda en esta PC hasta que desinstales PCTk.'
             $cfg = [PSCustomObject]@{ Url = $parsed.Url; Token = $parsed.Token }
+            $porGuardar = $true
         }
 
         $salida.Intentado = $true
         Write-PctkWork '  Subiendo el paquete al CRM...'
         $r = Send-BundleToCrm -ZipPath $ZipPath -Url $cfg.Url -Token $cfg.Token
+
+        # 401 = esa llave no sirve (mal pegada, vencida o dada de baja). Se ofrece
+        # pegar otra UNA vez.
+        if ([int]$r.StatusCode -eq 401) {
+            Write-PctkWarn ('  [!] {0}' -f $r.Message)
+            if ($porGuardar) {
+                Write-PctkHint '  Ese codigo no se guarda.'
+            } else {
+                Write-PctkHint '  La llave guardada en esta PC ya no sirve.'
+            }
+            Write-PctkHint '  Uno nuevo sale del CRM, en "Llaves de subida".'
+            [string] $otro = Read-Host '  Codigo de conexion nuevo (Enter para saltear)'
+
+            if (-not [string]::IsNullOrWhiteSpace($otro)) {
+                $parsed = ConvertFrom-CrmConnectionString -Text $otro
+                if ($parsed.Ok) {
+                    $cfg = [PSCustomObject]@{ Url = $parsed.Url; Token = $parsed.Token }
+                    $porGuardar = $true
+                    Write-PctkWork '  Subiendo el paquete al CRM...'
+                    $r = Send-BundleToCrm -ZipPath $ZipPath -Url $cfg.Url -Token $cfg.Token
+                } else {
+                    Write-PctkWarn ('  [!] {0}' -f $parsed.Error)
+                }
+            }
+        }
+
+        # Se guarda si el CRM lo acepto o si no se pudo saber (sin red, 5xx, 302,
+        # 422, 429): si despues resulta malo, el 401 lo vuelve a pedir.
+        if ($porGuardar -and [int]$r.StatusCode -ne 401) {
+            if (Save-CrmConfig -Url $cfg.Url -Token $cfg.Token -OutputRootOverride $OutputRootOverride) {
+                Write-PctkOk '  [OK] Conexion guardada. Queda en esta PC hasta que desinstales PCTk.'
+            } else {
+                Write-PctkWarn '  [!] No pude guardar la conexion; la proxima vez hay que pegarla de nuevo.'
+            }
+        }
 
         if ($r.Ok) {
             $salida.Ok = $true
@@ -576,6 +702,22 @@ function Invoke-CrmUploadOffer {
             }
 
             Write-ActionAudit -Action 'Crm.Upload' -Status 'Success' -Summary ([string]$r.Key)
+
+            # #160 T1: los datos del service, tambien si el paquete era repetido
+            # (reemplaza). Si no andan, el paquete ya esta arriba: el resultado no
+            # cambia.
+            [string] $runId = ''
+            if ($null -ne $r.PSObject.Properties['Id']) { $runId = [string]$r.Id }
+            $d = Send-DatosToCrm -ZipPath $ZipPath -Url $cfg.Url -Token $cfg.Token -RunId $runId
+            if ($d.Ok) {
+                Write-PctkOk '  [OK] Los datos del service tambien quedaron en el CRM.'
+                Write-ActionAudit -Action 'Crm.Datos' -Status 'Success' -Summary ('HTTP {0}' -f $d.StatusCode)
+            } elseif ($d.Intentado) {
+                Write-PctkHint '  Los datos del service no viajaron aparte: se completan al abrir el paquete en el CRM.'
+                Write-ActionAudit -Action 'Crm.Datos' -Status 'Failed' -Summary ('HTTP {0}' -f $d.StatusCode)
+            } else {
+                Write-ActionAudit -Action 'Crm.Datos' -Status 'Skipped' -Summary ([string]$d.Motivo)
+            }
         } elseif ([int]$r.StatusCode -eq 422) {
             # #142: el CRM revisa el ZIP y lo RECHAZO por roto o incompleto.
             # Reintentar no lo arregla, asi que deja de ofrecerse como pendiente.
@@ -593,7 +735,12 @@ function Invoke-CrmUploadOffer {
             Write-ActionAudit -Action 'Crm.Upload' -Status 'Failed' -Summary ('Rechazado 422: {0}' -f [string]$r.Message)
         } else {
             $salida.Motivo = 'fallo'
-            Write-PctkWarn ('  [!] {0}' -f $r.Message)
+            if ([int]$r.StatusCode -eq 401) {
+                # Lo que contesto el CRM ya se mostro arriba.
+                Write-PctkWarn '  [!] El CRM no acepto la llave: el paquete no se subio.'
+            } else {
+                Write-PctkWarn ('  [!] {0}' -f $r.Message)
+            }
             Write-PctkHint '  El paquete quedo en el Escritorio de esta PC: no se perdio nada.'
             Write-ActionAudit -Action 'Crm.Upload' -Status 'Failed' -Summary ([string]$r.Message)
         }
