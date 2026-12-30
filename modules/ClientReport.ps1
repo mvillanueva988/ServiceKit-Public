@@ -457,6 +457,16 @@ function New-ClientReport {
             _CR_H '      </table>'
         }
 
+        # ── Integridad de memoria (#155): solo si la prendio Windows ──────────
+        [string] $hvciNote = ''
+        try { $hvciNote = [string] (Get-HvciClientNote -Snapshot $PostSnapshot) } catch { $hvciNote = '' }
+        if ($hvciNote) {
+            _CR_H '      <div class="sub-title">Seguridad de Windows</div>'
+            _CR_H '      <table class="info-table">'
+            _CR_Row 'Protección' $hvciNote
+            _CR_H '      </table>'
+        }
+
         # Discos
         [object] $disksObj = $PostSnapshot.PSObject.Properties['Disks']
         if ($null -ne $disksObj -and $null -ne $disksObj.Value) {

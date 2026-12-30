@@ -1,5 +1,67 @@
 ﻿Set-StrictMode -Version Latest
 
+# ─── #155: ¿quien prendio Integridad de memoria? ─────────────────────────────
+# Desde oct-2026 las actualizaciones de Windows la prenden solas en equipos aptos:
+#   https://techcommunity.microsoft.com/blog/windows-itpro-blog/expanding-memory-integrity-protection-across-windows-devices/4551984
+# Para atribuirlo hace falta saber que significa cada valor de WasEnabledBy, y
+# Microsoft NO lo documenta (leido 29-12):
+#   https://learn.microsoft.com/en-us/windows-hardware/design/device-experiences/oem-hvci-enablement
+#       (el fabricante pone WasEnabledBy=1 en su imagen junto con Enabled=1; no dice
+#       quien lo escribe despues ni que escribe la activacion por actualizacion)
+#   https://learn.microsoft.com/en-us/windows/security/hardware-security/enable-virtualization-based-protection-of-code-integrity
+#       (sin el valor la pantalla sale en gris; con 2 se comporta normal)
+# Ninguna de las dos dice "este numero = usuario" ni "este = Windows".
+
+function Get-HvciOriginTable {
+    <#
+        Valor de WasEnabledBy (como texto) -> 'Windows' | 'usuario'. VACIA a proposito:
+        una entrada se agrega solo con fuente primaria de Microsoft y su URL al lado.
+    #>
+    [CmdletBinding()]
+    [OutputType([hashtable])]
+    param()
+    return @{}
+}
+
+function Get-HvciOrigin {
+    <#
+        Funcion pura sobre lo que devuelve Get-HvciRegistryFacts (o el bloque
+        HvciRegistry del snapshot). Origen: 'Windows' | 'usuario' |
+        'origen no documentado'. Valor: el crudo.
+    #>
+    [CmdletBinding()]
+    [OutputType([PSCustomObject])]
+    param([AllowNull()] [object] $Facts)
+    [object] $valor = 'no determinado'
+    if ($null -ne $Facts) {
+        $prop = $Facts.PSObject.Properties['WasEnabledBy']
+        if ($null -ne $prop -and $null -ne $prop.Value) { $valor = $prop.Value }
+    }
+    [string] $origen = 'origen no documentado'
+    [hashtable] $tabla = Get-HvciOriginTable
+    if ($tabla.ContainsKey([string] $valor)) { $origen = [string] $tabla[[string] $valor] }
+    return [PSCustomObject]@{ Origen = $origen; Valor = $valor }
+}
+
+function Get-HvciClientNote {
+    <#
+        El renglon del papel del cliente, o '' si no hay nada que decirle. Solo si
+        esta CORRIENDO y la prendio Windows; lo del usuario o sin documentar es
+        informacion del operador. Snapshot sin los campos: ''.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([AllowNull()] [object] $Snapshot)
+    if ($null -eq $Snapshot) { return '' }
+    $dg  = $Snapshot.PSObject.Properties['DeviceGuard']
+    $reg = $Snapshot.PSObject.Properties['HvciRegistry']
+    if ($null -eq $dg -or $null -eq $dg.Value -or $null -eq $reg -or $null -eq $reg.Value) { return '' }
+    $running = $dg.Value.PSObject.Properties['HvciRunning']
+    if ($null -eq $running -or $running.Value -ne $true) { return '' }
+    if ((Get-HvciOrigin -Facts $reg.Value).Origen -ne 'Windows') { return '' }
+    return 'Integridad de memoria (una protección de Windows) la activó una actualización de Windows; puede bajar el rendimiento en juegos.'
+}
+
 # ─── Get-CoreIsolationStatus ──────────────────────────────────────────────────
 function Get-CoreIsolationStatus {
     <#
@@ -16,6 +78,8 @@ function Get-CoreIsolationStatus {
           - VbsConfigured / VbsRunning      : si VBS está habilitado/corriendo
           - HvciConfigured / HvciRunning    : idem para HVCI
           - HypervisorPresent               : Hyper-V virtualization activo
+          - HvciRegistry / HvciOrigin       : #155, crudos del registro y quien
+                                              la prendio
           - WslHyperVRequirement            : si VBS/Hyper-V son necesarios
                                               para WSL2 en esta máquina
           - SecurityServicesConfigured/Running: arrays raw del WMI
@@ -81,6 +145,8 @@ function Get-CoreIsolationStatus {
     }
     catch { }
 
+    [PSCustomObject] $hvciFacts = Get-HvciRegistryFacts
+
     return [PSCustomObject]@{
         VbsConfigured                = $vbsConfigured
         VbsRunning                   = $vbsRunning
@@ -91,6 +157,8 @@ function Get-CoreIsolationStatus {
         VbsRegistryEnabled           = $vbsEnabledReg
         SecurityServicesConfigured   = $svcConfigured
         SecurityServicesRunning      = $svcRunning
+        HvciRegistry                 = $hvciFacts
+        HvciOrigin                   = (Get-HvciOrigin -Facts $hvciFacts)
     }
 }
 
