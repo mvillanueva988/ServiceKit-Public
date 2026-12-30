@@ -2044,11 +2044,45 @@ function Get-EnergyDiffRows {
     return $rows.ToArray()
 }
 
+# ─── Orden entre dos snapshots (#160 T0) ──────────────────────────────────────
+function Test-SnapshotNewer {
+    <#
+    .SYNOPSIS
+        $true si el snapshot A es posterior al B, al segundo. Manda el Timestamp de
+        los dos; si a alguno le falta o no se lee, la fecha de los dos archivos.
+    #>
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param(
+        [Parameter(Mandatory)] [object] $SnapshotA,
+        [Parameter(Mandatory)] [string] $PathA,
+        [Parameter(Mandatory)] [object] $SnapshotB,
+        [Parameter(Mandatory)] [string] $PathB
+    )
+
+    [datetime[]] $when = @()
+    foreach ($snap in @($SnapshotA, $SnapshotB)) {
+        [datetime] $d = [datetime]::MinValue
+        if ([datetime]::TryParseExact([string] (_BatteryProp -Instance $snap -Name 'Timestamp'), 'yyyy-MM-dd HH:mm:ss',
+                [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::None, [ref] $d)) {
+            $when += $d
+        }
+    }
+    if ($when.Count -ne 2) {
+        $when = @(foreach ($p in @($PathA, $PathB)) {
+            [datetime] $t = (Get-Item -LiteralPath $p).LastWriteTime
+            $t.AddTicks(-($t.Ticks % [TimeSpan]::TicksPerSecond))
+        })
+    }
+    return ($when[0] -gt $when[1])
+}
+
 # ─── Compare-Snapshot ─────────────────────────────────────────────────────────
 function Compare-Snapshot {
     <#
     .SYNOPSIS
         Carga los JSONs PRE y POST más recientes (o los indicados) y retorna un diff estructurado.
+        Si elige alguno solo y el POST es anterior al PRE, tira (#160 T0).
     #>
     [CmdletBinding()]
     param(
@@ -2064,7 +2098,7 @@ function Compare-Snapshot {
                 Sort-Object LastWriteTime -Descending
         )
         if ($preFiles.Count -eq 0) {
-            throw 'No se encontro snapshot PRE. Usa la opcion [7] antes del service.'
+            throw 'No se encontro snapshot PRE. Usa la opcion [3] antes del service.'
         }
         $PrePath = $preFiles[0].FullName
     }
@@ -2075,13 +2109,24 @@ function Compare-Snapshot {
                 Sort-Object LastWriteTime -Descending
         )
         if ($postFiles.Count -eq 0) {
-            throw 'No se encontro snapshot POST. Usa la opcion [8] despues del service.'
+            throw 'No se encontro snapshot POST. Usa la opcion [4] despues del service.'
         }
         $PostPath = $postFiles[0].FullName
     }
 
     [PSCustomObject] $pre  = Get-Content $PrePath  -Raw | ConvertFrom-Json
     [PSCustomObject] $post = Get-Content $PostPath -Raw | ConvertFrom-Json
+
+    # #160 T0: la PC conserva el historial; un POST de otra visita no es el "despues"
+    # de este PRE. Con las dos rutas explicitas decide el que llama.
+    if (-not ($PSBoundParameters.ContainsKey('PrePath') -and $PSBoundParameters.ContainsKey('PostPath')) -and
+        (Test-SnapshotNewer -SnapshotA $pre -PathA $PrePath -SnapshotB $post -PathB $PostPath)) {
+        [string] $postWhen = [string] (_BatteryProp -Instance $post -Name 'Timestamp')
+        if ([string]::IsNullOrWhiteSpace($postWhen)) {
+            $postWhen = (Get-Item -LiteralPath $PostPath).LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss', [System.Globalization.CultureInfo]::InvariantCulture)
+        }
+        throw ('El ultimo snapshot POST es de un service anterior ({0}). Toma el POST de hoy con la opcion [4].' -f $postWhen)
+    }
 
     # Diff de volúmenes — join por letra de unidad
     [System.Collections.Generic.List[PSCustomObject]] $volDiff =
@@ -2154,8 +2199,8 @@ function Compare-Snapshot {
     return [PSCustomObject]@{
         PreFile          = [string]   (Split-Path $PrePath  -Leaf)
         PostFile         = [string]   (Split-Path $PostPath -Leaf)
-        PreTimestamp     = [string]   $pre.Timestamp
-        PostTimestamp    = [string]   $post.Timestamp
+        PreTimestamp     = [string]   (_BatteryProp -Instance $pre -Name 'Timestamp')
+        PostTimestamp    = [string]   (_BatteryProp -Instance $post -Name 'Timestamp')
         PreUptimeHours   = [double]   $pre.UptimeHours
         PostUptimeHours  = [double]   $post.UptimeHours
         ComputerName     = [string]   $post.ComputerName

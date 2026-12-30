@@ -773,32 +773,37 @@ function Invoke-ClientReport {
     }
 
     # Leer el snapshot mas reciente para la ficha del equipo.
-    # #29/#30: se prefiere el POST, pero si no hay (visita de DIAGNOSTICO, sin
-    # pipeline auto) se cae al PRE. El PRE trae exactamente la misma ficha del
-    # equipo (CPU, RAM, discos, bateria, servicios), asi que el reporte pasa de
-    # inservible a entregable en el caso mas comun de la primera visita.
+    # #29/#30: en una visita de DIAGNOSTICO no hay POST y la ficha sale del PRE, que
+    # trae los mismos datos del equipo. #160 T0: manda el mas NUEVO, sea PRE o POST
+    # (un POST de una visita vieja no describe el equipo de hoy).
     # HONESTIDAD (regla de New-ClientReport: "nunca se fabrica un delta"): esto
-    # SOLO alimenta la ficha del equipo. El panel Antes/Despues depende del
-    # Compare, que sin POST sigue diciendo "no disponible" -- y esta bien, porque
-    # no hubo servicio que comparar.
-    # NOTA: no hace falta re-rotular el panel. El titulo "Tu equipo" es honesto con
-    # PRE o con POST (es la ficha del equipo, no un "despues"), y "Antes y despues"
-    # sigue diciendo "no disponible" solo. El fallback alcanza.
-    [PSCustomObject] $postSnap = $null
+    # SOLO alimenta la ficha; el panel Antes/Despues depende del Compare.
+    [PSCustomObject] $fichaSnap = $null
     try {
         [string] $snapshotsDir = Join-Path (Split-Path $PSScriptRoot -Parent) 'output\snapshots'
         if (Test-Path -LiteralPath $snapshotsDir) {
-            [object[]] $postFiles = @(Get-ChildItem -Path $snapshotsDir -Filter '*_post.json' -File -ErrorAction SilentlyContinue |
-                Sort-Object LastWriteTime -Descending)
-            if ($postFiles.Count -gt 0) {
-                $postSnap = Get-Content -LiteralPath $postFiles[0].FullName -Raw -Encoding UTF8 | ConvertFrom-Json
-            } else {
-                [object[]] $preFiles = @(Get-ChildItem -Path $snapshotsDir -Filter '*_pre.json' -File -ErrorAction SilentlyContinue |
+            [hashtable] $last = @{}
+            foreach ($fase in @('pre', 'post')) {
+                [object[]] $files = @(Get-ChildItem -Path $snapshotsDir -Filter ('*_{0}.json' -f $fase) -File -ErrorAction SilentlyContinue |
                     Sort-Object LastWriteTime -Descending)
-                if ($preFiles.Count -gt 0) {
-                    $postSnap = Get-Content -LiteralPath $preFiles[0].FullName -Raw -Encoding UTF8 | ConvertFrom-Json
-                    Write-PctkHint '  [i] Sin snapshot POST: la ficha del equipo sale del PRE (estado actual).'
+                if ($files.Count -eq 0) { continue }
+                try {
+                    $last[$fase] = @{
+                        Path = [string] $files[0].FullName
+                        Snap = (Get-Content -LiteralPath $files[0].FullName -Raw -Encoding UTF8 | ConvertFrom-Json)
+                    }
+                } catch {
+                    Write-PctkHint ('  [i] Snapshot ilegible: {0}' -f $_.Exception.Message)
                 }
+            }
+            if ($last.ContainsKey('pre') -and (-not $last.ContainsKey('post') -or
+                    (Test-SnapshotNewer -SnapshotA $last['pre'].Snap -PathA $last['pre'].Path -SnapshotB $last['post'].Snap -PathB $last['post'].Path))) {
+                $fichaSnap = $last['pre'].Snap
+                [string] $porque = 'Sin snapshot POST'
+                if ($last.ContainsKey('post')) { $porque = 'El ultimo POST es anterior al PRE' }
+                Write-PctkHint ('  [i] {0}: la ficha del equipo sale del PRE (estado actual).' -f $porque)
+            } elseif ($last.ContainsKey('post')) {
+                $fichaSnap = $last['post'].Snap
             }
         }
     } catch {
@@ -807,7 +812,7 @@ function Invoke-ClientReport {
 
     try {
         $r = New-ClientReport `
-            -PostSnapshot $postSnap `
+            -PostSnapshot $fichaSnap `
             -Compare      $compareResult `
             -OutputPath   $outPath `
             -OpenAfter

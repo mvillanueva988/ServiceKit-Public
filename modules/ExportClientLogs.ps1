@@ -398,6 +398,13 @@ function Invoke-CloseService {
     # Si no hay PRE y POST no se escribe nada: un diagnostico sin cierre no tiene
     # comparacion, y un archivo vacio se leeria como "no mejoro nada", que es
     # distinto de "no habia con que comparar".
+    # #160 T0: compare.json es de ESTE cierre o no existe. El de una visita anterior
+    # se borra por su ruta exacta; si hay par valido se vuelve a escribir abajo.
+    [string] $oldCompare = Join-Path $outputRoot 'state\compare.json'
+    if (Test-Path -LiteralPath $oldCompare -PathType Leaf) {
+        try { Remove-Item -LiteralPath $oldCompare -Force -ErrorAction Stop }
+        catch { Write-PctkWarn ('  [!] No se pudo borrar la comparacion anterior: {0}' -f $_.Exception.Message) }
+    }
     [string] $comparePath = $null
     try {
         if (Get-Command -Name 'Compare-Snapshot' -CommandType Function -ErrorAction SilentlyContinue) {
