@@ -129,6 +129,27 @@ function Remove-PctkItem {
     }
 }
 
+function Rename-PctkFolder {
+    # Rename con reintento (~3 s): un antivirus que todavia lee lo recien extraido hace
+    # fallar el primer intento. Si no se puede, el error sale al que llama.
+    param(
+        [Parameter(Mandatory)] [string] $Path,
+        [Parameter(Mandatory)] [string] $Target
+    )
+
+    [string] $leaf = Split-Path -Leaf $Target
+    for ([int] $try = 1; $true; $try++) {
+        try {
+            Rename-Item -LiteralPath $Path -NewName $leaf -ErrorAction Stop
+            return
+        }
+        catch {
+            if ($try -ge 7) { throw }
+            Start-Sleep -Milliseconds 500
+        }
+    }
+}
+
 function Get-PctkLocalMain {
     # El main.ps1 que se puede arrancar: el instalado o, si quedo apartado, el anterior.
     foreach ($root in @($InstallPath, $oldPath)) {
@@ -240,7 +261,7 @@ function Resume-PctkUpdate {
     if (-not (Test-Path -LiteralPath $InstallPath)) {
         if (-not (Test-Path -LiteralPath (Join-Path $oldPath 'main.ps1'))) { return }
         try {
-            Rename-Item -LiteralPath $oldPath -NewName (Split-Path -Leaf $InstallPath) -ErrorAction Stop
+            Rename-PctkFolder -Path $oldPath -Target $InstallPath
         }
         catch {
             Write-Host ("  [!] No se pudo restituir '{0}': {1}" -f $oldPath, $_.Exception.Message) -ForegroundColor Yellow
@@ -360,7 +381,7 @@ function Invoke-Launch {
     if (Test-Path -LiteralPath $InstallPath) {
         try {
             if (Test-Path -LiteralPath $oldPath) { throw ("todavia existe '{0}'" -f $oldPath) }
-            Rename-Item -LiteralPath $InstallPath -NewName (Split-Path -Leaf $oldPath) -ErrorAction Stop
+            Rename-PctkFolder -Path $InstallPath -Target $oldPath
         }
         catch {
             Write-Host ("  [!] No se actualizo: {0}" -f $_.Exception.Message) -ForegroundColor Red
@@ -373,7 +394,7 @@ function Invoke-Launch {
 
     # ── Poner la nueva en su lugar ────────────────────────────────────────────
     try {
-        Rename-Item -LiteralPath $newPath -NewName (Split-Path -Leaf $InstallPath) -ErrorAction Stop
+        Rename-PctkFolder -Path $newPath -Target $InstallPath
     }
     catch {
         Write-Host ("  [!] No se pudo instalar la actualizacion: {0}" -f $_.Exception.Message) -ForegroundColor Red

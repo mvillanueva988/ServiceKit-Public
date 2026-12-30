@@ -16,7 +16,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string[]] $Case = @('A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'),
+    [string[]] $Case = @('A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I'),
     # G: probar un k de cada GStep (1 = todos).
     [int] $GStep = 1,
     # Para mutaciones: probar otra copia del instalador.
@@ -119,6 +119,8 @@ param([int] $FailAt = 0, [string] $Mode = 'throw', [switch] $Offline, [string] $
 $env:TEMP = '__TMP__'; $env:TMP = '__TMP__'; $env:PCTK161_MARK = '__MARK__'
 $global:N = 0
 $global:Lock = $null
+$global:Stuck = ''
+$global:Seen = @{}
 function Invoke-RestMethod {
     [CmdletBinding()] param($Uri, $UserAgent)
     if ($Offline) { throw 'sin red' }
@@ -136,9 +138,16 @@ function Invoke-WebRequest {
 function Step-Call([string] $What) {
     $global:N++
     Add-Content -LiteralPath '__CALLS__' -Value "$global:N $What"
-    if ($global:N -eq $FailAt) {
+    # throw: la llamada k falla SIEMPRE, tambien en los reintentos del instalador.
+    if ($global:N -eq $FailAt -or ($global:Stuck -ne '' -and $What -eq $global:Stuck)) {
         if ($Mode -eq 'kill') { [Environment]::Exit(9) }
+        $global:Stuck = $What
         throw "fallo inyectado en la llamada $global:N"
+    }
+    # flaky: cada rename falla la primera vez (antivirus leyendo lo recien extraido).
+    if ($Mode -eq 'flaky' -and $What -like 'Rename *' -and -not $global:Seen.ContainsKey($What)) {
+        $global:Seen[$What] = $true
+        throw 'fallo transitorio inyectado'
     }
 }
 function Move-Item {
@@ -388,6 +397,18 @@ function Test-CaseH {
         } else {
             Assert-True (-not (Test-Path -LiteralPath ($s.Install + '.anterior'))) 'H: no borro .anterior sin output\' $s
         }
+    }
+}
+
+function Test-CaseI {
+    # Un rename que falla una vez no puede dejar la PC sin actualizar ni, en una limpia, sin PCTk.
+    foreach ($old in @($true, $false)) {
+        $s = New-Scenario
+        if ($old) { Add-OldInstall $s.Install }
+        Invoke-Installer $s @('-Mode', 'flaky')
+        Assert-True ((Get-Booted $s) -eq 'NUEVA') ('I: con una falla transitoria arranco "{0}" en vez de la nueva' -f (Get-Booted $s)) $s
+        if ($old) { Assert-Updated $s 'I' }
+        Assert-True (@(Get-Content -LiteralPath $s.Calls | Where-Object { $_ -match ' Rename ' }).Count -ge 2) 'I: el arnes no llego a fallar' $s
     }
 }
 
